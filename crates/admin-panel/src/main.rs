@@ -515,8 +515,22 @@ impl eframe::App for AdminPanelApp {
                 );
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                    if ui
+                        .button(
+                            RichText::new("  Encerrar Servidor  ")
+                                .size(12.5)
+                                .color(colors::DANGER),
+                        )
+                        .clicked()
+                    {
+                        if let Ok(mut e) = self.allow_exit.lock() {
+                            *e = true;
+                        }
+                        std::process::exit(0);
+                    }
+                    ui.add_space(6.0);
                     ui.label(
-                        RichText::new("Fechar a janela mantém\no servidor em 2º plano.")
+                        RichText::new("Fechar a janela (X) mantém\no servidor em 2º plano.")
                             .size(11.5)
                             .color(colors::TEXT_MUTED),
                     );

@@ -65,6 +65,9 @@ pub async fn send_notification_to_targets(state: &AppState, notif: &Notification
             target_hosts.insert(st.hostname.to_uppercase());
         }
     }
+    if matches!(notif.target_scope, TargetScope::All) {
+        target_hosts.extend(online_hosts);
+    }
 
     // Se o escopo for Hosts explícitos e algum ainda não estiver na tabela stations, inclui mesmo assim
     if let TargetScope::Hosts(hosts) = &notif.target_scope {
