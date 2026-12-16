@@ -1,2 +1,2 @@
-server_url = "ws://127.0.0.1:8080/ws"
+server_url = "auto"
 heartbeat_interval_secs = 15

@@ -71,7 +71,7 @@ impl ClientConfig {
             }
         }
         Self {
-            server_url: "ws://127.0.0.1:8080/ws".to_string(),
+            server_url: "auto".to_string(),
             heartbeat_interval_secs: 15,
         }
     }
@@ -83,6 +83,29 @@ impl ClientConfig {
         std::fs::write(path, toml::to_string_pretty(self)?)?;
         Ok(())
     }
+}
+
+/// Descobre automaticamente o servidor Admin na rede local via UDP broadcast (porta 8081).
+async fn discover_admin_ws_url() -> Option<String> {
+    let sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await.ok()?;
+    let _ = sock.set_broadcast(true);
+    let magic = b"HRMJ_NOTIFY_DISCOVER";
+    let _ = sock.send_to(magic, "255.255.255.255:8081").await;
+    let _ = sock.send_to(magic, "127.0.0.1:8081").await;
+
+    let mut buf = [0u8; 512];
+    if let Ok(Ok((len, peer))) = tokio::time::timeout(
+        std::time::Duration::from_millis(1200),
+        sock.recv_from(&mut buf),
+    )
+    .await
+    {
+        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&buf[..len]) {
+            let port = val.get("port").and_then(|p| p.as_u64()).unwrap_or(8080);
+            return Some(format!("ws://{}:{}/ws", peer.ip(), port));
+        }
+    }
+    None
 }
 
 fn pick_best_lan_ipv4() -> String {
@@ -181,6 +204,7 @@ struct PopupApp {
     queue: Arc<Mutex<VecDeque<NotificationPayload>>>,
     ack_tx: mpsc::UnboundedSender<WsClientMessage>,
     connected: Arc<Mutex<bool>>,
+    active_server_url: Arc<Mutex<String>>,
     shared_cfg: Arc<Mutex<ClientConfig>>,
     reconnect_tx: tokio::sync::watch::Sender<u64>,
     cfg_url_input: String,
@@ -204,6 +228,7 @@ impl PopupApp {
         queue: Arc<Mutex<VecDeque<NotificationPayload>>>,
         ack_tx: mpsc::UnboundedSender<WsClientMessage>,
         connected: Arc<Mutex<bool>>,
+        active_server_url: Arc<Mutex<String>>,
         shared_cfg: Arc<Mutex<ClientConfig>>,
         reconnect_tx: tokio::sync::watch::Sender<u64>,
         show_status_mode: Arc<Mutex<bool>>,
@@ -219,6 +244,7 @@ impl PopupApp {
             queue,
             ack_tx,
             connected,
+            active_server_url,
             shared_cfg,
             reconnect_tx,
             cfg_url_input: initial_url,
@@ -508,20 +534,25 @@ impl PopupApp {
                     ui.separator();
                     ui.add_space(10.0);
 
+                    let active_url = self
+                        .active_server_url
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or_default();
                     let (st_txt, st_col) = if is_conn {
-                        ("Conectado ao Servidor", colors::SUCCESS)
+                        (format!("Conectado em {}", active_url), colors::SUCCESS)
                     } else {
-                        ("Desconectado (tentando reconectar...)", colors::DANGER)
+                        ("Desconectado (procurando servidor Admin na rede...)".to_string(), colors::DANGER)
                     };
-                    ui.label(RichText::new(st_txt).size(14.5).color(st_col));
+                    ui.label(RichText::new(st_txt).size(14.0).color(st_col));
                     ui.add_space(6.0);
                     ui.label(format!("Estação: {}  |  IP: {}  |  Usuário: {}", hb.hostname, hb.ip_address, hb.logged_user));
                     ui.add_space(12.0);
 
-                    ui.label("Endereço WebSocket do Servidor Principal:");
+                    ui.label("Servidor Principal (use 'auto' para descoberta automática na rede):");
                     ui.add(
                         egui::TextEdit::singleline(&mut self.cfg_url_input)
-                            .hint_text("ws://IP_DO_SERVIDOR:8080/ws")
+                            .hint_text("auto ou ws://IP_DO_SERVIDOR:8080/ws")
                             .desired_width(f32::INFINITY),
                     );
                     ui.add_space(8.0);
@@ -536,7 +567,11 @@ impl PopupApp {
                             let new_url = self.cfg_url_input.trim().to_string();
                             let save_path = client_data_dir().join("client-config.toml");
                             if let Ok(mut cfg) = self.shared_cfg.lock() {
-                                cfg.server_url = new_url;
+                                cfg.server_url = if new_url.is_empty() {
+                                    "auto".to_string()
+                                } else {
+                                    new_url
+                                };
                                 match cfg.save(&save_path) {
                                     Ok(_) => {
                                         let next_gen = *self.reconnect_tx.borrow() + 1;
@@ -550,6 +585,20 @@ impl PopupApp {
                                     }
                                 }
                             }
+                        }
+
+                        if ui.button("Descobrir Automaticamente").clicked() {
+                            self.cfg_url_input = "auto".to_string();
+                            let save_path = client_data_dir().join("client-config.toml");
+                            if let Ok(mut cfg) = self.shared_cfg.lock() {
+                                cfg.server_url = "auto".to_string();
+                                let _ = cfg.save(&save_path);
+                            }
+                            let next_gen = *self.reconnect_tx.borrow() + 1;
+                            let _ = self.reconnect_tx.send(next_gen);
+                            self.cfg_status_msg = Some(
+                                "Buscando servidor Admin na rede local...".to_string(),
+                            );
                         }
 
                         if ui.button("Ocultar para Bandeja").clicked() {
@@ -575,6 +624,7 @@ fn spawn_ws_client(
     mut ack_rx: mpsc::UnboundedReceiver<WsClientMessage>,
     mut reconnect_rx: tokio::sync::watch::Receiver<u64>,
     connected: Arc<Mutex<bool>>,
+    active_server_url: Arc<Mutex<String>>,
     egui_ctx_slot: Arc<Mutex<Option<egui::Context>>>,
     hwnd_slot: Arc<AtomicIsize>,
 ) {
@@ -583,13 +633,53 @@ fn spawn_ws_client(
         rt.block_on(async move {
             loop {
                 let cfg = shared_cfg.lock().map(|c| c.clone()).unwrap_or(ClientConfig {
-                    server_url: "ws://127.0.0.1:8080/ws".to_string(),
+                    server_url: "auto".to_string(),
                     heartbeat_interval_secs: 15,
                 });
-                info!("Conectando ao servidor {}", cfg.server_url);
-                match tokio_tungstenite::connect_async(&cfg.server_url).await {
-                    Ok((ws_stream, _)) => {
-                        info!("Conectado ao servidor de notificações!");
+
+                let configured = cfg.server_url.trim();
+                let target_url = if configured.is_empty()
+                    || configured.eq_ignore_ascii_case("auto")
+                    || configured == "ws://127.0.0.1:8080/ws"
+                {
+                    if let Some(found) = discover_admin_ws_url().await {
+                        info!("Servidor Admin descoberto automaticamente: {}", found);
+                        found
+                    } else if configured.eq_ignore_ascii_case("auto") || configured.is_empty() {
+                        "ws://127.0.0.1:8080/ws".to_string()
+                    } else {
+                        configured.to_string()
+                    }
+                } else {
+                    configured.to_string()
+                };
+
+                info!("Conectando ao servidor {}", target_url);
+                let connect_res = match tokio_tungstenite::connect_async(&target_url).await {
+                    Ok(ok) => Ok((target_url.clone(), ok)),
+                    Err(e) => {
+                        // Se a URL configurada falhou, tenta descoberta automática na LAN como fallback
+                        if let Some(found) = discover_admin_ws_url().await {
+                            if found != target_url {
+                                info!("Fallback por descoberta automática: {}", found);
+                                tokio_tungstenite::connect_async(&found)
+                                    .await
+                                    .map(|ok| (found, ok))
+                            } else {
+                                Err(e)
+                            }
+                        } else {
+                            Err(e)
+                        }
+                    }
+                };
+
+                match connect_res {
+                    Ok((used_url, (ws_stream, _))) => {
+                        info!("Conectado ao servidor de notificações em {}!", used_url);
+                        if let Ok(mut u) = active_server_url.lock() {
+                            *u = used_url;
+                        }
                         if let Ok(mut c) = connected.lock() {
                             *c = true;
                         }
@@ -676,6 +766,7 @@ fn run_client() -> anyhow::Result<()> {
     let (ack_tx, ack_rx) = mpsc::unbounded_channel();
     let (reconnect_tx, reconnect_rx) = tokio::sync::watch::channel(0u64);
     let connected = Arc::new(Mutex::new(false));
+    let active_server_url = Arc::new(Mutex::new(String::new()));
     let show_status_mode = Arc::new(Mutex::new(false));
     let egui_ctx_slot: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
     let hwnd_slot = Arc::new(AtomicIsize::new(0));
@@ -772,6 +863,7 @@ fn run_client() -> anyhow::Result<()> {
         ack_rx,
         reconnect_rx,
         connected.clone(),
+        active_server_url.clone(),
         egui_ctx_slot.clone(),
         hwnd_slot.clone(),
     );
@@ -796,6 +888,7 @@ fn run_client() -> anyhow::Result<()> {
                 queue,
                 ack_tx,
                 connected,
+                active_server_url,
                 shared_cfg,
                 reconnect_tx,
                 show_status_mode,

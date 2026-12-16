@@ -7,8 +7,41 @@ use anyhow::Result;
 use axum::{routing::get, Json, Router};
 use chrono::Utc;
 use shared::models::{CreateNotificationRequest, NotificationPayload};
-use tracing::info;
+use tracing::{info, warn};
 use uuid::Uuid;
+
+pub const DISCOVERY_PORT: u16 = 8081;
+pub const DISCOVERY_MAGIC: &[u8] = b"HRMJ_NOTIFY_DISCOVER";
+
+async fn spawn_udp_discovery(ws_port: u16) {
+    let bind_addr = format!("0.0.0.0:{}", DISCOVERY_PORT);
+    match tokio::net::UdpSocket::bind(&bind_addr).await {
+        Ok(sock) => {
+            info!("Descoberta automática UDP ativa na porta {}", DISCOVERY_PORT);
+            let hostname = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "ADMIN".to_string());
+            let reply = serde_json::json!({
+                "service": "hrmj-notificacoes",
+                "port": ws_port,
+                "hostname": hostname,
+            })
+            .to_string();
+
+            tokio::spawn(async move {
+                let mut buf = [0u8; 256];
+                loop {
+                    if let Ok((len, peer)) = sock.recv_from(&mut buf).await {
+                        if &buf[..len] == DISCOVERY_MAGIC {
+                            let _ = sock.send_to(reply.as_bytes(), peer).await;
+                        }
+                    }
+                }
+            });
+        }
+        Err(e) => {
+            warn!("Não foi possível abrir porta UDP {}: {}", DISCOVERY_PORT, e);
+        }
+    }
+}
 
 pub async fn start_server(config: AppConfig) -> Result<AppState> {
     let db = Database::open(&config.server.database_path)?;
@@ -22,7 +55,10 @@ pub async fn start_server(config: AppConfig) -> Result<AppState> {
         .with_state(state.clone());
 
     let listener = tokio::net::TcpListener::bind(&config.server.listen_addr).await?;
+    let ws_port = listener.local_addr().map(|a| a.port()).unwrap_or(8080);
     info!("Servidor Admin ouvindo em {}", config.server.listen_addr);
+
+    spawn_udp_discovery(ws_port).await;
 
     tokio::spawn(async move {
         if let Err(e) = axum::serve(
