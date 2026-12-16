@@ -14,8 +14,8 @@ use shared::models::{
     StationInfo, TargetScope,
 };
 use shared::ui_theme::{
-    colors, heading_text, load_texture_from_bytes, setup_outfit_theme, subheading_text, LOGO_HRMJ,
-    LOGO_IMS,
+    colors, heading_text, load_texture_from_bytes, office_card_frame, setup_outfit_theme,
+    subheading_text, LOGO_HRMJ, LOGO_IMS,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -360,30 +360,31 @@ impl eframe::App for AdminPanelApp {
 
         let online_count = self.stations.iter().filter(|s| s.online).count();
 
-        // Cabeçalho Top Bar
+        // Cabeçalho Top Bar estilo Office (Branco com borda inferior sutil)
         egui::TopBottomPanel::top("header")
             .frame(
                 egui::Frame::none()
                     .fill(colors::BG_CARD)
+                    .stroke(egui::Stroke::new(1.0_f32, colors::BORDER))
                     .inner_margin(egui::Margin::symmetric(20.0, 12.0)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     if let Some(tex) = &self.logo_hrmj {
-                        ui.add(egui::Image::new(tex).max_height(38.0).maintain_aspect_ratio(true));
+                        ui.add(egui::Image::new(tex).max_height(36.0).maintain_aspect_ratio(true));
                         ui.add_space(10.0);
                     }
                     if let Some(tex) = &self.logo_ims {
-                        ui.add(egui::Image::new(tex).max_height(38.0).maintain_aspect_ratio(true));
+                        ui.add(egui::Image::new(tex).max_height(36.0).maintain_aspect_ratio(true));
                         ui.add_space(14.0);
                     }
                     ui.vertical(|ui| {
                         ui.label(heading_text(
-                            concat!("Central de Notificações Corporativas  v", env!("CARGO_PKG_VERSION")),
-                            20.0,
+                            concat!("Central de Notificações Corporativas  •  v", env!("CARGO_PKG_VERSION")),
+                            19.0,
                         ));
                         let sync_txt = if let Some(err) = &self.last_ad_error {
-                            format!("Erro AD: {} (ver aba Configurações AD)", err)
+                            format!("Erro AD: {} (ver Configurações AD)", err)
                         } else {
                             format!(
                                 "Último sync: {}",
@@ -391,13 +392,13 @@ impl eframe::App for AdminPanelApp {
                             )
                         };
                         let sync_color = if self.last_ad_error.is_some() {
-                            colors::WARNING
+                            colors::DANGER
                         } else {
                             colors::TEXT_MUTED
                         };
                         ui.label(
                             RichText::new(format!(
-                                "AD: {} OUs | {} Estações ({} Online) | {}",
+                                "AD: {} OUs  |  {} Estações ({} Online)  |  {}",
                                 self.ous.len(),
                                 self.stations.len(),
                                 online_count,
@@ -409,38 +410,18 @@ impl eframe::App for AdminPanelApp {
                     });
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .button(RichText::new("Sincronizar AD Agora").size(13.5))
-                            .clicked()
-                        {
+                        let sync_btn = egui::Button::new(
+                            RichText::new("  Sincronizar AD  ")
+                                .size(13.5)
+                                .color(Color32::WHITE),
+                        )
+                        .fill(colors::ACCENT)
+                        .rounding(Rounding::same(5.0))
+                        .min_size(Vec2::new(130.0, 32.0));
+                        if ui.add(sync_btn).clicked() {
                             self.trigger_ad_sync();
                         }
                     });
-                });
-
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    ui.selectable_value(
-                        &mut self.active_tab,
-                        ActiveTab::Compose,
-                        RichText::new("  Nova Notificação  ").size(14.5),
-                    );
-                    ui.selectable_value(
-                        &mut self.active_tab,
-                        ActiveTab::Stations,
-                        RichText::new(format!("  Estações AD ({})  ", self.stations.len())).size(14.5),
-                    );
-                    ui.selectable_value(
-                        &mut self.active_tab,
-                        ActiveTab::History,
-                        RichText::new(format!("  Agendamentos & Histórico ({})  ", self.notifications.len()))
-                            .size(14.5),
-                    );
-                    ui.selectable_value(
-                        &mut self.active_tab,
-                        ActiveTab::Settings,
-                        RichText::new("  Configurações AD  ").size(14.5),
-                    );
                 });
             });
 
@@ -451,15 +432,23 @@ impl eframe::App for AdminPanelApp {
                 .frame(
                     egui::Frame::none()
                         .fill(if is_err {
-                            Color32::from_rgb(127, 29, 29)
+                            Color32::from_rgb(253, 231, 233)
                         } else {
-                            Color32::from_rgb(20, 83, 45)
+                            Color32::from_rgb(223, 246, 221)
                         })
-                        .inner_margin(egui::Margin::symmetric(20.0, 6.0)),
+                        .stroke(egui::Stroke::new(
+                            1.0_f32,
+                            if is_err { colors::DANGER } else { colors::SUCCESS },
+                        ))
+                        .inner_margin(egui::Margin::symmetric(20.0, 7.0)),
                 )
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(msg).color(Color32::WHITE).size(13.5));
+                        ui.label(
+                            RichText::new(msg)
+                                .color(if is_err { colors::DANGER } else { colors::SUCCESS })
+                                .size(13.5),
+                        );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("Fechar").clicked() {
                                 if let Ok(mut b) = self.status_banner.lock() {
@@ -471,12 +460,75 @@ impl eframe::App for AdminPanelApp {
                 });
         }
 
-        // Conteúdo Principal
+        // Menu Lateral estilo Opções do Microsoft Office
+        egui::SidePanel::left("office_sidebar")
+            .resizable(false)
+            .exact_width(240.0)
+            .frame(
+                egui::Frame::none()
+                    .fill(colors::BG_SIDEBAR)
+                    .stroke(egui::Stroke::new(1.0_f32, colors::BORDER))
+                    .inner_margin(egui::Margin::symmetric(12.0, 16.0)),
+            )
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new("OPÇÕES DO SISTEMA")
+                        .size(11.5)
+                        .color(colors::TEXT_MUTED),
+                );
+                ui.add_space(10.0);
+
+                Self::render_sidebar_item(
+                    ui,
+                    &mut self.active_tab,
+                    ActiveTab::Compose,
+                    "Nova Notificação",
+                    "Enviar comunicados e fotos",
+                );
+                ui.add_space(4.0);
+                Self::render_sidebar_item(
+                    ui,
+                    &mut self.active_tab,
+                    ActiveTab::Stations,
+                    &format!("Estações & AD ({})", self.stations.len()),
+                    "Hostname, IP, usuário e OU",
+                );
+                ui.add_space(4.0);
+                Self::render_sidebar_item(
+                    ui,
+                    &mut self.active_tab,
+                    ActiveTab::History,
+                    &format!("Agendamentos ({})", self.notifications.len()),
+                    "Recorrência e confirmações",
+                );
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(10.0);
+
+                Self::render_sidebar_item(
+                    ui,
+                    &mut self.active_tab,
+                    ActiveTab::Settings,
+                    "Configurações AD",
+                    "Servidor LDAP e credenciais",
+                );
+
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                    ui.label(
+                        RichText::new("Fechar a janela mantém\no servidor em 2º plano.")
+                            .size(11.5)
+                            .color(colors::TEXT_MUTED),
+                    );
+                });
+            });
+
+        // Conteúdo Principal (Canvas claro estilo Office)
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
                     .fill(colors::BG_PRIMARY)
-                    .inner_margin(egui::Margin::same(20.0)),
+                    .inner_margin(egui::Margin::same(22.0)),
             )
             .show(ctx, |ui| match self.active_tab {
                 ActiveTab::Compose => self.render_compose_tab(ctx, ui),
@@ -488,11 +540,68 @@ impl eframe::App for AdminPanelApp {
 }
 
 impl AdminPanelApp {
+    fn render_sidebar_item(
+        ui: &mut egui::Ui,
+        current: &mut ActiveTab,
+        target: ActiveTab,
+        title: &str,
+        subtitle: &str,
+    ) {
+        let selected = *current == target;
+        let bg = if selected {
+            colors::ACCENT_SOFT
+        } else {
+            Color32::TRANSPARENT
+        };
+        let stroke = if selected {
+            egui::Stroke::new(1.0_f32, Color32::from_rgb(199, 224, 244))
+        } else {
+            egui::Stroke::NONE
+        };
+
+        let resp = egui::Frame::none()
+            .fill(bg)
+            .stroke(stroke)
+            .rounding(Rounding::same(6.0))
+            .inner_margin(egui::Margin::symmetric(12.0, 9.0))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    if selected {
+                        let (rect, _) = ui.allocate_exact_size(Vec2::new(3.5, 28.0), egui::Sense::hover());
+                        ui.painter().rect_filled(rect, Rounding::same(2.0), colors::ACCENT);
+                        ui.add_space(6.0);
+                    }
+                    ui.vertical(|ui| {
+                        let title_color = if selected {
+                            colors::ACCENT
+                        } else {
+                            colors::TEXT_PRIMARY
+                        };
+                        ui.label(
+                            RichText::new(title)
+                                .size(14.0)
+                                .color(title_color),
+                        );
+                        ui.label(
+                            RichText::new(subtitle)
+                                .size(11.5)
+                                .color(colors::TEXT_MUTED),
+                        );
+                    });
+                });
+            });
+
+        if resp.response.interact(egui::Sense::click()).clicked() {
+            *current = target;
+        }
+    }
+
     fn render_compose_tab(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.columns(2, |cols| {
                 // Coluna Esquerda: Conteúdo do Aviso e Frequência
-                cols[0].group(|ui| {
+                office_card_frame().show(&mut cols[0], |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.label(subheading_text("Conteúdo do Aviso", 16.0));
                     ui.add_space(8.0);
@@ -580,7 +689,7 @@ impl AdminPanelApp {
                 });
 
                 // Coluna Direita: Seleção de Alvos (AD)
-                cols[1].group(|ui| {
+                office_card_frame().show(&mut cols[1], |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.label(subheading_text("Destinatários (Active Directory)", 16.0));
                     ui.add_space(8.0);
@@ -687,7 +796,10 @@ impl AdminPanelApp {
     }
 
     fn render_stations_tab(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        office_card_frame().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.set_min_height(ui.available_height());
+            ui.horizontal(|ui| {
             ui.label("Buscar:");
             ui.add(
                 egui::TextEdit::singleline(&mut self.station_search)
@@ -780,11 +892,12 @@ impl AdminPanelApp {
                     }
                 });
         });
+        });
     }
 
     fn render_history_tab(&mut self, ui: &mut egui::Ui) {
         ui.columns(2, |cols| {
-            cols[0].group(|ui| {
+            office_card_frame().show(&mut cols[0], |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.label(subheading_text("Notificações e Agendamentos", 16.0));
                 ui.add_space(8.0);
@@ -865,7 +978,7 @@ impl AdminPanelApp {
                 }
             });
 
-            cols[1].group(|ui| {
+            office_card_frame().show(&mut cols[1], |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(subheading_text("Confirmações de Leitura (Ciente)", 16.0));
@@ -911,7 +1024,7 @@ impl AdminPanelApp {
     }
 
     fn render_settings_tab(&mut self, ui: &mut egui::Ui) {
-        ui.group(|ui| {
+        office_card_frame().show(ui, |ui| {
             ui.set_max_width(640.0);
             ui.label(subheading_text("Configurações do Active Directory (LDAP)", 16.0));
             ui.add_space(8.0);

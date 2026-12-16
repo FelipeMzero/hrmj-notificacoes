@@ -253,7 +253,7 @@ impl eframe::App for PopupApp {
                                 .size(15.0)
                                 .color(colors::TEXT_PRIMARY),
                         )
-                        .fill(Color32::from_rgb(51, 65, 85))
+                        .fill(Color32::from_rgb(237, 235, 233))
                         .rounding(Rounding::same(6.0));
                         if ui.add(close_btn).on_hover_text("Fechar notificação").clicked() {
                             self.acknowledge_and_close(ctx, &notif.id);

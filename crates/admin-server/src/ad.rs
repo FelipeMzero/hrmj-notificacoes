@@ -42,17 +42,38 @@ fn extract_ou_name(ou_dn: &str) -> String {
     }
 }
 
+/// Normaliza o usuário AD: se vier sem '@' ou '\', anexa o domínio extraído do base_dn.
+fn normalize_ad_username(username: &str, base_dn: &str) -> String {
+    let trimmed = username.trim();
+    if trimmed.contains('@') || trimmed.contains('\\') || trimmed.contains('=') {
+        return trimmed.to_string();
+    }
+    let domain_parts: Vec<&str> = base_dn
+        .split(',')
+        .filter_map(|part| {
+            let p = part.trim();
+            p.strip_prefix("DC=").or_else(|| p.strip_prefix("dc="))
+        })
+        .collect();
+    if domain_parts.is_empty() {
+        trimmed.to_string()
+    } else {
+        format!("{}@{}", trimmed, domain_parts.join("."))
+    }
+}
+
 /// Conecta no Active Directory via LDAP e busca OUs e Computadores.
 pub async fn fetch_ad_directory(cfg: &AdConfig) -> Result<AdSyncResult> {
     if cfg.username.trim().is_empty() || cfg.password.trim().is_empty() {
         anyhow::bail!("Credenciais do Active Directory não configuradas.");
     }
+    let bind_user = normalize_ad_username(&cfg.username, &cfg.base_dn);
     let (conn, mut ldap) = LdapConnAsync::new(&cfg.ldap_url)
         .await
         .with_context(|| format!("Falha ao conectar no LDAP {}", cfg.ldap_url))?;
     ldap3::drive!(conn);
 
-    ldap.simple_bind(&cfg.username, &cfg.password)
+    ldap.simple_bind(&bind_user, &cfg.password)
         .await
         .context("Falha na autenticação LDAP (verifique usuário/senha)")?
         .success()
