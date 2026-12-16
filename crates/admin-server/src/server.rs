@@ -25,7 +25,12 @@ pub async fn start_server(config: AppConfig) -> Result<AppState> {
     info!("Servidor Admin ouvindo em {}", config.server.listen_addr);
 
     tokio::spawn(async move {
-        if let Err(e) = axum::serve(listener, app).await {
+        if let Err(e) = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        {
             tracing::error!("Erro no servidor HTTP/WS: {}", e);
         }
     });

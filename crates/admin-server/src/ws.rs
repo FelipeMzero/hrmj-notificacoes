@@ -1,6 +1,7 @@
 use crate::state::AppState;
 use axum::{
     extract::{
+        connect_info::ConnectInfo,
         ws::{Message, WebSocket, WebSocketUpgrade},
         State,
     },
@@ -8,14 +9,19 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt};
 use shared::models::{WsClientMessage, WsServerMessage};
+use std::net::SocketAddr;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
-pub async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_socket(socket, state))
+pub async fn ws_handler(
+    ws: WebSocketUpgrade,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_socket(socket, peer_addr, state))
 }
 
-async fn handle_socket(socket: WebSocket, state: AppState) {
+async fn handle_socket(socket: WebSocket, peer_addr: SocketAddr, state: AppState) {
     let (mut sender, mut receiver) = socket.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<WsServerMessage>();
 
@@ -37,7 +43,13 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
             Message::Text(text) => {
                 if let Ok(client_msg) = serde_json::from_str::<WsClientMessage>(&text) {
                     match client_msg {
-                        WsClientMessage::Heartbeat(hb) => {
+                        WsClientMessage::Heartbeat(mut hb) => {
+                            let peer_ip = peer_addr.ip().to_string();
+                            if (hb.ip_address.is_empty() || hb.ip_address == "127.0.0.1")
+                                && !peer_addr.ip().is_loopback()
+                            {
+                                hb.ip_address = peer_ip;
+                            }
                             let host = hb.hostname.to_uppercase();
                             let is_new = registered_host.as_deref() != Some(host.as_str());
                             if is_new {

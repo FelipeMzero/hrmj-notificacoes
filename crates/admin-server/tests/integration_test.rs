@@ -5,8 +5,8 @@ use admin_server::server::{create_and_dispatch_notification, start_server};
 use chrono::{Duration, Utc};
 use futures_util::{SinkExt, StreamExt};
 use shared::models::{
-    AckPayload, ClientHeartbeat, CreateNotificationRequest, OuInfo, Recurrence, StationInfo,
-    TargetScope, WsClientMessage, WsServerMessage,
+    AckPayload, AdUserInfo, ClientHeartbeat, CreateNotificationRequest, OuInfo, Recurrence,
+    StationInfo, TargetScope, WsClientMessage, WsServerMessage,
 };
 use std::collections::HashSet;
 use tokio_tungstenite::tungstenite::Message;
@@ -37,11 +37,21 @@ fn test_sqlite_persistence_and_pending_deliveries() {
     }])
     .unwrap();
 
+    db.upsert_ad_users(&[AdUserInfo {
+        username: "felipe.monteiro".to_string(),
+        display_name: "Felipe Monteiro".to_string(),
+        department: "TI".to_string(),
+        distinguished_name: "CN=Felipe Monteiro,OU=TI,DC=hrmj,DC=pa,DC=org".to_string(),
+    }])
+    .unwrap();
+
     db.upsert_ad_stations(&[StationInfo {
         hostname: "SUPORTE-01".to_string(),
         dns_hostname: "SUPORTE-01.hrmj.pa.org".to_string(),
         ip_address: "10.0.0.15".to_string(),
         logged_user: String::new(),
+        user_full_name: String::new(),
+        user_department: String::new(),
         ou_dn: "OU=TI,OU=ADM,DC=hrmj,DC=pa,DC=org".to_string(),
         ou_name: "TI".to_string(),
         os: "Windows 11 Pro".to_string(),
@@ -55,7 +65,7 @@ fn test_sqlite_persistence_and_pending_deliveries() {
         ip_address: "10.0.0.15".to_string(),
         logged_user: "felipe.monteiro".to_string(),
         domain: "HRMJ".to_string(),
-        version: "0.1.0".to_string(),
+        version: "0.0.6".to_string(),
     })
     .unwrap();
 
@@ -64,6 +74,8 @@ fn test_sqlite_persistence_and_pending_deliveries() {
     let stations = db.list_stations(&online).unwrap();
     assert_eq!(stations.len(), 1);
     assert_eq!(stations[0].logged_user, "felipe.monteiro");
+    assert_eq!(stations[0].user_full_name, "Felipe Monteiro");
+    assert_eq!(stations[0].user_department, "TI");
     assert_eq!(stations[0].ou_name, "TI");
     assert!(stations[0].online);
 }
@@ -84,6 +96,7 @@ async fn test_active_directory_real_ldap_query() {
 
     assert!(!res.ous.is_empty(), "Deve retornar OUs do AD");
     assert!(!res.stations.is_empty(), "Deve retornar estações do AD");
+    assert!(!res.users.is_empty(), "Deve retornar usuários ativos do AD");
 }
 
 #[tokio::test]

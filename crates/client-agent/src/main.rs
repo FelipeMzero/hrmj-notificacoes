@@ -85,15 +85,28 @@ impl ClientConfig {
     }
 }
 
+fn pick_best_lan_ipv4() -> String {
+    if let Ok(ifaces) = local_ip_address::list_afinet_netifas() {
+        for (_name, ip) in ifaces {
+            if let std::net::IpAddr::V4(v4) = ip {
+                if !v4.is_loopback() && !v4.is_link_local() {
+                    return v4.to_string();
+                }
+            }
+        }
+    }
+    local_ip_address::local_ip()
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|_| "127.0.0.1".to_string())
+}
+
 fn current_heartbeat() -> ClientHeartbeat {
     let hostname = std::env::var("COMPUTERNAME")
         .unwrap_or_else(|_| "ESTACAO-DESCONHECIDA".to_string())
         .to_uppercase();
     let logged_user = std::env::var("USERNAME").unwrap_or_else(|_| "Desconhecido".to_string());
     let domain = std::env::var("USERDOMAIN").unwrap_or_else(|_| "HRMJ".to_string());
-    let ip_address = local_ip_address::local_ip()
-        .map(|ip| ip.to_string())
-        .unwrap_or_else(|_| "127.0.0.1".to_string());
+    let ip_address = pick_best_lan_ipv4();
 
     ClientHeartbeat {
         hostname,
@@ -169,6 +182,7 @@ struct PopupApp {
     ack_tx: mpsc::UnboundedSender<WsClientMessage>,
     connected: Arc<Mutex<bool>>,
     shared_cfg: Arc<Mutex<ClientConfig>>,
+    reconnect_tx: tokio::sync::watch::Sender<u64>,
     cfg_url_input: String,
     cfg_status_msg: Option<String>,
     show_status_mode: Arc<Mutex<bool>>,
@@ -191,6 +205,7 @@ impl PopupApp {
         ack_tx: mpsc::UnboundedSender<WsClientMessage>,
         connected: Arc<Mutex<bool>>,
         shared_cfg: Arc<Mutex<ClientConfig>>,
+        reconnect_tx: tokio::sync::watch::Sender<u64>,
         show_status_mode: Arc<Mutex<bool>>,
         egui_ctx_slot: Arc<Mutex<Option<egui::Context>>>,
         hwnd_slot: Arc<AtomicIsize>,
@@ -205,6 +220,7 @@ impl PopupApp {
             ack_tx,
             connected,
             shared_cfg,
+            reconnect_tx,
             cfg_url_input: initial_url,
             cfg_status_msg: None,
             show_status_mode,
@@ -512,7 +528,7 @@ impl PopupApp {
 
                     ui.horizontal(|ui| {
                         let save_btn = egui::Button::new(
-                            RichText::new("  Salvar Servidor  ").color(Color32::WHITE),
+                            RichText::new("  Salvar e Reconectar  ").color(Color32::WHITE),
                         )
                         .fill(colors::ACCENT)
                         .rounding(Rounding::same(5.0));
@@ -523,8 +539,10 @@ impl PopupApp {
                                 cfg.server_url = new_url;
                                 match cfg.save(&save_path) {
                                     Ok(_) => {
+                                        let next_gen = *self.reconnect_tx.borrow() + 1;
+                                        let _ = self.reconnect_tx.send(next_gen);
                                         self.cfg_status_msg = Some(
-                                            "Salvo! Reinicie o agente pela bandeja para conectar ao novo endereço.".to_string(),
+                                            "Salvo! Reconectando ao servidor...".to_string(),
                                         );
                                     }
                                     Err(e) => {
@@ -555,6 +573,7 @@ fn spawn_ws_client(
     shared_cfg: Arc<Mutex<ClientConfig>>,
     queue: Arc<Mutex<VecDeque<NotificationPayload>>>,
     mut ack_rx: mpsc::UnboundedReceiver<WsClientMessage>,
+    mut reconnect_rx: tokio::sync::watch::Receiver<u64>,
     connected: Arc<Mutex<bool>>,
     egui_ctx_slot: Arc<Mutex<Option<egui::Context>>>,
     hwnd_slot: Arc<AtomicIsize>,
@@ -588,6 +607,10 @@ fn spawn_ws_client(
 
                         loop {
                             tokio::select! {
+                                Ok(_) = reconnect_rx.changed() => {
+                                    info!("Reconectando por solicitação do usuário...");
+                                    break;
+                                }
                                 _ = hb_interval.tick() => {
                                     let hb = WsClientMessage::Heartbeat(current_heartbeat());
                                     if let Ok(txt) = serde_json::to_string(&hb) {
@@ -633,7 +656,10 @@ fn spawn_ws_client(
                 if let Ok(mut c) = connected.lock() {
                     *c = false;
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+                    _ = reconnect_rx.changed() => {}
+                }
             }
         });
     });
@@ -648,6 +674,7 @@ fn run_client() -> anyhow::Result<()> {
 
     let queue = Arc::new(Mutex::new(VecDeque::new()));
     let (ack_tx, ack_rx) = mpsc::unbounded_channel();
+    let (reconnect_tx, reconnect_rx) = tokio::sync::watch::channel(0u64);
     let connected = Arc::new(Mutex::new(false));
     let show_status_mode = Arc::new(Mutex::new(false));
     let egui_ctx_slot: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
@@ -743,6 +770,7 @@ fn run_client() -> anyhow::Result<()> {
         shared_cfg.clone(),
         queue.clone(),
         ack_rx,
+        reconnect_rx,
         connected.clone(),
         egui_ctx_slot.clone(),
         hwnd_slot.clone(),
@@ -769,6 +797,7 @@ fn run_client() -> anyhow::Result<()> {
                 ack_tx,
                 connected,
                 shared_cfg,
+                reconnect_tx,
                 show_status_mode,
                 egui_ctx_slot,
                 hwnd_slot,

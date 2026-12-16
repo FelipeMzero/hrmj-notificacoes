@@ -10,8 +10,8 @@ use eframe::egui;
 use egui::{Color32, RichText, Rounding, TextureHandle, Vec2, ViewportCommand};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use shared::models::{
-    CreateNotificationRequest, NotificationAckInfo, NotificationPayload, OuInfo, Recurrence,
-    StationInfo, TargetScope,
+    AdUserInfo, CreateNotificationRequest, NotificationAckInfo, NotificationPayload, OuInfo,
+    Recurrence, StationInfo, TargetScope,
 };
 use shared::ui_theme::{
     colors, heading_text, load_texture_from_bytes, office_card_frame, setup_outfit_theme,
@@ -62,6 +62,7 @@ struct AdminPanelApp {
     // Cache de dados para UI
     ous: Vec<OuInfo>,
     stations: Vec<StationInfo>,
+    ad_users: Vec<AdUserInfo>,
     notifications: Vec<NotificationPayload>,
     acks: Vec<NotificationAckInfo>,
     last_ad_sync: Option<String>,
@@ -87,6 +88,8 @@ struct AdminPanelApp {
     station_search: String,
     station_ou_filter: String,
     only_online: bool,
+    only_with_user: bool,
+    show_ad_users_list: bool,
 
     // Aba Histórico
     selected_notif_for_acks: Option<String>,
@@ -125,6 +128,7 @@ impl AdminPanelApp {
             logos_loaded: false,
             ous: Vec::new(),
             stations: Vec::new(),
+            ad_users: Vec::new(),
             notifications: Vec::new(),
             acks: Vec::new(),
             last_ad_sync: None,
@@ -146,6 +150,8 @@ impl AdminPanelApp {
             station_search: String::new(),
             station_ou_filter: String::new(),
             only_online: false,
+            only_with_user: false,
+            show_ad_users_list: false,
             selected_notif_for_acks: None,
             cfg_ldap_url: ad_cfg.ldap_url,
             cfg_base_dn: ad_cfg.base_dn,
@@ -175,6 +181,7 @@ impl AdminPanelApp {
         if let Ok(db) = self.state.db.lock() {
             self.ous = db.list_ous().unwrap_or_default();
             self.stations = db.list_stations(&online_hosts).unwrap_or_default();
+            self.ad_users = db.list_ad_users().unwrap_or_default();
             self.notifications = db.list_notifications().unwrap_or_default();
             self.acks = db
                 .list_acks(self.selected_notif_for_acks.as_deref())
@@ -398,10 +405,11 @@ impl eframe::App for AdminPanelApp {
                         };
                         ui.label(
                             RichText::new(format!(
-                                "AD: {} OUs  |  {} Estações ({} Online)  |  {}",
+                                "AD: {} OUs  |  {} Estações ({} Online)  |  {} Usuários AD  |  {}",
                                 self.ous.len(),
                                 self.stations.len(),
                                 online_count,
+                                self.ad_users.len(),
                                 sync_txt
                             ))
                             .size(12.5)
@@ -813,99 +821,240 @@ impl AdminPanelApp {
         office_card_frame().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.set_min_height(ui.available_height());
+
+            // Resumo de Usuários Ativos Online no topo
+            let active_stations: Vec<&StationInfo> = self
+                .stations
+                .iter()
+                .filter(|s| s.online || !s.logged_user.is_empty())
+                .collect();
+
             ui.horizontal(|ui| {
-            ui.label("Buscar:");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.station_search)
-                    .hint_text("Hostname, IP, usuário ou OU...")
-                    .desired_width(240.0),
-            );
-            ui.add_space(10.0);
-            ui.checkbox(&mut self.only_online, "Somente Online");
-            ui.add_space(10.0);
-
-            egui::ComboBox::from_label("OU")
-                .selected_text(if self.station_ou_filter.is_empty() {
-                    "Todas as OUs".to_string()
-                } else {
-                    self.station_ou_filter.clone()
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.station_ou_filter, String::new(), "Todas as OUs");
-                    for ou in &self.ous {
-                        ui.selectable_value(
-                            &mut self.station_ou_filter,
-                            ou.name.clone(),
-                            &ou.name,
-                        );
-                    }
+                ui.label(subheading_text(
+                    &format!("Usuários Ativos nas Estações ({})", active_stations.len()),
+                    15.5,
+                ));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.selectable_value(
+                        &mut self.show_ad_users_list,
+                        true,
+                        format!("Usuários AD ({})", self.ad_users.len()),
+                    );
+                    ui.selectable_value(
+                        &mut self.show_ad_users_list,
+                        false,
+                        format!("Estações ({})", self.stations.len()),
+                    );
                 });
-        });
-        ui.add_space(10.0);
+            });
+            ui.add_space(6.0);
 
-        let q = self.station_search.to_lowercase();
-        let filtered: Vec<&StationInfo> = self
-            .stations
-            .iter()
-            .filter(|st| {
-                if self.only_online && !st.online {
-                    return false;
+            if !active_stations.is_empty() && !self.show_ad_users_list {
+                egui::ScrollArea::horizontal()
+                    .id_salt("active_users_strip")
+                    .max_height(56.0)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            for st in active_stations.iter().take(12) {
+                                let user_display = if !st.user_full_name.is_empty() {
+                                    format!("{} ({})", st.user_full_name, st.logged_user)
+                                } else if !st.logged_user.is_empty() {
+                                    st.logged_user.clone()
+                                } else {
+                                    "Sem sessão".to_string()
+                                };
+                                let badge_col = if st.online {
+                                    colors::SUCCESS
+                                } else {
+                                    colors::TEXT_MUTED
+                                };
+                                egui::Frame::none()
+                                    .fill(colors::ACCENT_SOFT)
+                                    .stroke(egui::Stroke::new(1.0_f32, colors::BORDER))
+                                    .rounding(Rounding::same(6.0))
+                                    .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+                                    .show(ui, |ui| {
+                                        ui.vertical(|ui| {
+                                            ui.label(
+                                                RichText::new(format!("● {}", user_display))
+                                                    .size(12.5)
+                                                    .color(badge_col),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{} • {} • {}",
+                                                    st.hostname,
+                                                    if st.ip_address.is_empty() { "-" } else { &st.ip_address },
+                                                    st.ou_name
+                                                ))
+                                                .size(11.0)
+                                                .color(colors::TEXT_MUTED),
+                                            );
+                                        });
+                                    });
+                            }
+                        });
+                    });
+                ui.add_space(8.0);
+            }
+
+            ui.horizontal(|ui| {
+                ui.label("Buscar:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.station_search)
+                        .hint_text("Hostname, IP, nome, usuário ou OU...")
+                        .desired_width(240.0),
+                );
+                if !self.show_ad_users_list {
+                    ui.add_space(10.0);
+                    ui.checkbox(&mut self.only_online, "Somente Online");
+                    ui.checkbox(&mut self.only_with_user, "Com usuário ativo");
+                    ui.add_space(10.0);
+
+                    egui::ComboBox::from_label("OU")
+                        .selected_text(if self.station_ou_filter.is_empty() {
+                            "Todas as OUs".to_string()
+                        } else {
+                            self.station_ou_filter.clone()
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.station_ou_filter, String::new(), "Todas as OUs");
+                            for ou in &self.ous {
+                                ui.selectable_value(
+                                    &mut self.station_ou_filter,
+                                    ou.name.clone(),
+                                    &ou.name,
+                                );
+                            }
+                        });
                 }
-                if !self.station_ou_filter.is_empty() && st.ou_name != self.station_ou_filter {
-                    return false;
-                }
-                if !q.is_empty() {
-                    let hay = format!(
-                        "{} {} {} {} {}",
-                        st.hostname, st.ip_address, st.logged_user, st.ou_name, st.ou_dn
-                    )
-                    .to_lowercase();
-                    if !hay.contains(&q) {
+            });
+            ui.add_space(10.0);
+
+            let q = self.station_search.to_lowercase();
+
+            if self.show_ad_users_list {
+                let filtered_users: Vec<&AdUserInfo> = self
+                    .ad_users
+                    .iter()
+                    .filter(|u| {
+                        if q.is_empty() {
+                            return true;
+                        }
+                        let hay = format!("{} {} {}", u.username, u.display_name, u.department)
+                            .to_lowercase();
+                        hay.contains(&q)
+                    })
+                    .collect();
+
+                ui.label(
+                    RichText::new(format!("Exibindo {} usuário(s) ativos do AD", filtered_users.len()))
+                        .color(colors::TEXT_MUTED)
+                        .size(12.5),
+                );
+                ui.add_space(6.0);
+
+                egui::ScrollArea::both().show(ui, |ui| {
+                    egui::Grid::new("ad_users_grid")
+                        .striped(true)
+                        .spacing([18.0, 8.0])
+                        .show(ui, |ui| {
+                            ui.label(subheading_text("Login (AD)", 13.5));
+                            ui.label(subheading_text("Nome Completo", 13.5));
+                            ui.label(subheading_text("Setor / Departamento", 13.5));
+                            ui.label(subheading_text("DN", 13.5));
+                            ui.end_row();
+
+                            for u in filtered_users {
+                                ui.label(&u.username);
+                                ui.label(if u.display_name.is_empty() { "-" } else { &u.display_name });
+                                ui.label(if u.department.is_empty() { "-" } else { &u.department });
+                                ui.label(RichText::new(&u.distinguished_name).size(11.5).color(colors::TEXT_MUTED));
+                                ui.end_row();
+                            }
+                        });
+                });
+                return;
+            }
+
+            let filtered: Vec<&StationInfo> = self
+                .stations
+                .iter()
+                .filter(|st| {
+                    if self.only_online && !st.online {
                         return false;
                     }
-                }
-                true
-            })
-            .collect();
-
-        ui.label(
-            RichText::new(format!("Exibindo {} estação(ões)", filtered.len()))
-                .color(colors::TEXT_MUTED)
-                .size(12.5),
-        );
-        ui.add_space(6.0);
-
-        egui::ScrollArea::both().show(ui, |ui| {
-            egui::Grid::new("stations_grid")
-                .striped(true)
-                .spacing([16.0, 8.0])
-                .show(ui, |ui| {
-                    ui.label(subheading_text("Status", 13.5));
-                    ui.label(subheading_text("Hostname", 13.5));
-                    ui.label(subheading_text("IP", 13.5));
-                    ui.label(subheading_text("Usuário Conectado", 13.5));
-                    ui.label(subheading_text("Setor (OU)", 13.5));
-                    ui.label(subheading_text("Sistema", 13.5));
-                    ui.label(subheading_text("Último Contato", 13.5));
-                    ui.end_row();
-
-                    for st in filtered {
-                        let (st_label, st_color) = if st.online {
-                            ("Online", colors::SUCCESS)
-                        } else {
-                            ("Offline", colors::TEXT_MUTED)
-                        };
-                        ui.label(RichText::new(st_label).color(st_color));
-                        ui.label(RichText::new(&st.hostname).color(colors::TEXT_PRIMARY));
-                        ui.label(if st.ip_address.is_empty() { "-" } else { &st.ip_address });
-                        ui.label(if st.logged_user.is_empty() { "-" } else { &st.logged_user });
-                        ui.label(&st.ou_name);
-                        ui.label(&st.os);
-                        ui.label(fmt_dt(st.last_seen));
-                        ui.end_row();
+                    if self.only_with_user && st.logged_user.is_empty() {
+                        return false;
                     }
-                });
-        });
+                    if !self.station_ou_filter.is_empty() && st.ou_name != self.station_ou_filter {
+                        return false;
+                    }
+                    if !q.is_empty() {
+                        let hay = format!(
+                            "{} {} {} {} {} {} {}",
+                            st.hostname,
+                            st.ip_address,
+                            st.logged_user,
+                            st.user_full_name,
+                            st.user_department,
+                            st.ou_name,
+                            st.ou_dn
+                        )
+                        .to_lowercase();
+                        if !hay.contains(&q) {
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .collect();
+
+            ui.label(
+                RichText::new(format!("Exibindo {} estação(ões)", filtered.len()))
+                    .color(colors::TEXT_MUTED)
+                    .size(12.5),
+            );
+            ui.add_space(6.0);
+
+            egui::ScrollArea::both().show(ui, |ui| {
+                egui::Grid::new("stations_grid")
+                    .striped(true)
+                    .spacing([16.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label(subheading_text("Status", 13.5));
+                        ui.label(subheading_text("Hostname", 13.5));
+                        ui.label(subheading_text("IP", 13.5));
+                        ui.label(subheading_text("Usuário Conectado", 13.5));
+                        ui.label(subheading_text("Setor (OU)", 13.5));
+                        ui.label(subheading_text("Sistema", 13.5));
+                        ui.label(subheading_text("Último Contato", 13.5));
+                        ui.end_row();
+
+                        for st in filtered {
+                            let (st_label, st_color) = if st.online {
+                                ("● Online", colors::SUCCESS)
+                            } else {
+                                ("○ Offline", colors::TEXT_MUTED)
+                            };
+                            let user_cell = if st.logged_user.is_empty() {
+                                "-".to_string()
+                            } else if !st.user_full_name.is_empty() {
+                                format!("{} ({})", st.user_full_name, st.logged_user)
+                            } else {
+                                st.logged_user.clone()
+                            };
+                            ui.label(RichText::new(st_label).color(st_color));
+                            ui.label(RichText::new(&st.hostname).color(colors::TEXT_PRIMARY));
+                            ui.label(if st.ip_address.is_empty() { "-" } else { &st.ip_address });
+                            ui.label(user_cell);
+                            ui.label(&st.ou_name);
+                            ui.label(&st.os);
+                            ui.label(fmt_dt(st.last_seen));
+                            ui.end_row();
+                        }
+                    });
+            });
         });
     }
 
@@ -918,6 +1067,7 @@ impl AdminPanelApp {
 
                 let mut action_toggle: Option<(String, bool)> = None;
                 let mut action_delete: Option<String> = None;
+                let mut action_resend: Option<NotificationPayload> = None;
 
                 egui::ScrollArea::vertical()
                     .id_salt("notif_hist_scroll")
@@ -954,6 +1104,9 @@ impl AdminPanelApp {
                                 );
                                 ui.add_space(4.0);
                                 ui.horizontal(|ui| {
+                                    if ui.small_button("Reenviar Agora").clicked() {
+                                        action_resend = Some(n.clone());
+                                    }
                                     if ui.small_button("Ver Leituras").clicked() {
                                         self.selected_notif_for_acks = Some(n.id.clone());
                                     }
@@ -975,6 +1128,16 @@ impl AdminPanelApp {
                         }
                     });
 
+                if let Some(notif) = action_resend {
+                    let st = self.state.clone();
+                    let banner = self.status_banner.clone();
+                    self.rt.spawn(async move {
+                        admin_server::scheduler::send_notification_to_targets(&st, &notif).await;
+                        if let Ok(mut b) = banner.lock() {
+                            *b = Some((format!("Notificação '{}' reenviada!", notif.title), false));
+                        }
+                    });
+                }
                 if let Some((id, active)) = action_toggle {
                     if let Ok(db) = self.state.db.lock() {
                         let _ = db.set_notification_active(&id, active);

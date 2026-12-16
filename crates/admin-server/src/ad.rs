@@ -1,12 +1,13 @@
 use crate::config::AdConfig;
 use anyhow::{Context, Result};
 use ldap3::{LdapConnAsync, Scope, SearchEntry};
-use shared::models::{OuInfo, StationInfo};
+use shared::models::{AdUserInfo, OuInfo, StationInfo};
 use tracing::{info, warn};
 
 pub struct AdSyncResult {
     pub ous: Vec<OuInfo>,
     pub stations: Vec<StationInfo>,
+    pub users: Vec<AdUserInfo>,
 }
 
 /// Extrai o DN pai de um Distinguished Name (remove o primeiro componente RDN).
@@ -132,7 +133,59 @@ pub async fn fetch_ad_directory(cfg: &AdConfig) -> Result<AdSyncResult> {
         .success()
         .context("Busca de computadores no AD falhou")?;
 
+    // 3. Buscar Usuários Ativos do AD (para exibir nome completo e setor)
+    let (user_entries, _res) = ldap
+        .search(
+            &cfg.base_dn,
+            Scope::Subtree,
+            "(&(objectClass=user)(objectCategory=person)(sAMAccountName=*)(!(userAccountControl:1.2.840.113556.1.4.803:=2)))",
+            vec!["sAMAccountName", "displayName", "department", "distinguishedName"],
+        )
+        .await
+        .context("Erro ao consultar usuários no AD")?
+        .success()
+        .context("Busca de usuários no AD falhou")?;
+
     let _ = ldap.unbind().await;
+
+    let mut users = Vec::with_capacity(user_entries.len());
+    for entry in user_entries {
+        let se = SearchEntry::construct(entry);
+        let username = se
+            .attrs
+            .get("sAMAccountName")
+            .and_then(|v| v.first())
+            .cloned()
+            .unwrap_or_default()
+            .to_lowercase();
+        if username.is_empty() || username.ends_with('$') {
+            continue;
+        }
+        let display_name = se
+            .attrs
+            .get("displayName")
+            .and_then(|v| v.first())
+            .cloned()
+            .unwrap_or_default();
+        let department = se
+            .attrs
+            .get("department")
+            .and_then(|v| v.first())
+            .cloned()
+            .unwrap_or_default();
+        let dn = se
+            .attrs
+            .get("distinguishedName")
+            .and_then(|v| v.first())
+            .cloned()
+            .unwrap_or(se.dn);
+        users.push(AdUserInfo {
+            username,
+            display_name,
+            department,
+            distinguished_name: dn,
+        });
+    }
 
     let mut stations = Vec::with_capacity(comp_entries.len());
     for entry in comp_entries {
@@ -178,6 +231,8 @@ pub async fn fetch_ad_directory(cfg: &AdConfig) -> Result<AdSyncResult> {
             dns_hostname,
             ip_address: String::new(),
             logged_user: String::new(),
+            user_full_name: String::new(),
+            user_department: String::new(),
             ou_dn,
             ou_name,
             os,
@@ -188,12 +243,13 @@ pub async fn fetch_ad_directory(cfg: &AdConfig) -> Result<AdSyncResult> {
 
     stations.sort_by(|a, b| a.hostname.cmp(&b.hostname));
     info!(
-        "AD Sync concluído: {} OUs, {} computadores encontrados",
+        "AD Sync concluído: {} OUs, {} computadores, {} usuários ativos",
         ous.len(),
-        stations.len()
+        stations.len(),
+        users.len()
     );
 
-    Ok(AdSyncResult { ous, stations })
+    Ok(AdSyncResult { ous, stations, users })
 }
 
 pub fn log_ad_warning(err: &anyhow::Error) {

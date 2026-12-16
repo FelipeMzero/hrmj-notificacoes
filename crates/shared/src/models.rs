@@ -100,6 +100,15 @@ pub struct OuInfo {
     pub parent_dn: Option<String>,
 }
 
+/// Usuário obtido do Active Directory.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AdUserInfo {
+    pub username: String,
+    pub display_name: String,
+    pub department: String,
+    pub distinguished_name: String,
+}
+
 /// Estação de trabalho (combinação dos dados do AD + Heartbeat em tempo real).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StationInfo {
@@ -107,6 +116,10 @@ pub struct StationInfo {
     pub dns_hostname: String,
     pub ip_address: String,
     pub logged_user: String,
+    #[serde(default)]
+    pub user_full_name: String,
+    #[serde(default)]
+    pub user_department: String,
     pub ou_dn: String,
     pub ou_name: String,
     pub os: String,

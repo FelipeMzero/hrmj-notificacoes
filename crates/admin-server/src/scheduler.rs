@@ -25,6 +25,7 @@ pub async fn sync_active_directory(state: &AppState) -> anyhow::Result<(usize, u
             .map_err(|_| anyhow::anyhow!("Mutex do banco envenenado"))?;
         db.upsert_ous(&result.ous)?;
         db.upsert_ad_stations(&result.stations)?;
+        db.upsert_ad_users(&result.users)?;
     }
 
     let now_str = Utc::now().format("%d/%m/%Y %H:%M:%S").to_string();

@@ -2,8 +2,8 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection};
 use shared::models::{
-    AckPayload, ClientHeartbeat, NotificationAckInfo, NotificationPayload, OuInfo, Recurrence,
-    StationInfo, TargetScope,
+    AckPayload, AdUserInfo, ClientHeartbeat, NotificationAckInfo, NotificationPayload, OuInfo,
+    Recurrence, StationInfo, TargetScope,
 };
 use std::path::Path;
 
@@ -64,6 +64,12 @@ impl Database {
                 hostname TEXT NOT NULL,
                 queued_at TEXT NOT NULL,
                 PRIMARY KEY (notification_id, hostname)
+            );
+            CREATE TABLE IF NOT EXISTS ad_users (
+                username TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL DEFAULT '',
+                department TEXT NOT NULL DEFAULT '',
+                distinguished_name TEXT NOT NULL DEFAULT ''
             );
             ",
         )?;
@@ -148,14 +154,57 @@ impl Database {
         Ok(())
     }
 
+    pub fn upsert_ad_users(&mut self, users: &[AdUserInfo]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM ad_users", [])?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO ad_users (username, display_name, department, distinguished_name) VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for u in users {
+                stmt.execute(params![
+                    u.username.to_lowercase(),
+                    u.display_name,
+                    u.department,
+                    u.distinguished_name
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_ad_users(&self) -> Result<Vec<AdUserInfo>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT username, display_name, department, distinguished_name FROM ad_users ORDER BY display_name ASC, username ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(AdUserInfo {
+                username: row.get(0)?,
+                display_name: row.get(1)?,
+                department: row.get(2)?,
+                distinguished_name: row.get(3)?,
+            })
+        })?;
+        let mut list = Vec::new();
+        for r in rows {
+            list.push(r?);
+        }
+        Ok(list)
+    }
+
     pub fn list_stations(&self, online_hosts: &std::collections::HashSet<String>) -> Result<Vec<StationInfo>> {
         let mut stmt = self.conn.prepare(
-            "SELECT hostname, dns_hostname, ip_address, logged_user, ou_dn, ou_name, os, last_seen
-             FROM stations ORDER BY hostname ASC",
+            "SELECT s.hostname, s.dns_hostname, s.ip_address, s.logged_user,
+                    COALESCE(u.display_name, ''), COALESCE(u.department, ''),
+                    s.ou_dn, s.ou_name, s.os, s.last_seen
+             FROM stations s
+             LEFT JOIN ad_users u ON LOWER(u.username) = LOWER(s.logged_user)
+             ORDER BY s.hostname ASC",
         )?;
         let rows = stmt.query_map([], |row| {
             let hostname: String = row.get(0)?;
-            let last_seen_str: Option<String> = row.get(7)?;
+            let last_seen_str: Option<String> = row.get(9)?;
             let last_seen = last_seen_str
                 .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
                 .map(|dt| dt.with_timezone(&Utc));
@@ -165,9 +214,11 @@ impl Database {
                 dns_hostname: row.get(1)?,
                 ip_address: row.get(2)?,
                 logged_user: row.get(3)?,
-                ou_dn: row.get(4)?,
-                ou_name: row.get(5)?,
-                os: row.get(6)?,
+                user_full_name: row.get(4)?,
+                user_department: row.get(5)?,
+                ou_dn: row.get(6)?,
+                ou_name: row.get(7)?,
+                os: row.get(8)?,
                 online,
                 last_seen,
             })
@@ -176,6 +227,13 @@ impl Database {
         for r in rows {
             list.push(r?);
         }
+        // Ordena primeiro as estações online e com usuário conectado
+        list.sort_by(|a, b| {
+            b.online
+                .cmp(&a.online)
+                .then_with(|| (!b.logged_user.is_empty()).cmp(&!a.logged_user.is_empty()))
+                .then_with(|| a.hostname.cmp(&b.hostname))
+        });
         Ok(list)
     }
 
