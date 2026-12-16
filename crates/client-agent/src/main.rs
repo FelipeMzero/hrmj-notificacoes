@@ -10,8 +10,8 @@ use shared::models::{
     AckPayload, ClientHeartbeat, NotificationPayload, WsClientMessage, WsServerMessage,
 };
 use shared::ui_theme::{
-    colors, heading_text, load_texture_from_base64, load_texture_from_bytes, office_card_frame,
-    setup_outfit_theme, subheading_text, LOGO_HRMJ, LOGO_IMS,
+    colors, heading_text, load_eframe_icon, load_texture_from_base64, load_texture_from_bytes,
+    load_tray_rgba, office_card_frame, setup_outfit_theme, subheading_text, LOGO_HRMJ, LOGO_IMS,
 };
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -188,9 +188,8 @@ fn current_heartbeat() -> ClientHeartbeat {
 }
 
 fn load_tray_icon() -> Option<Icon> {
-    let img = image::load_from_memory(LOGO_HRMJ).ok()?.into_rgba8();
-    let (w, h) = img.dimensions();
-    Icon::from_rgba(img.into_raw(), w, h).ok()
+    let (rgba, w, h) = load_tray_rgba()?;
+    Icon::from_rgba(rgba, w, h).ok()
 }
 
 #[cfg(windows)]
@@ -571,116 +570,217 @@ impl PopupApp {
     fn render_status_window(&mut self, ctx: &egui::Context) {
         let is_conn = self.connected.lock().map(|g| *g).unwrap_or(false);
         let hb = current_heartbeat();
+        let active_url = self
+            .active_server_url
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
 
-        egui::CentralPanel::default()
+        egui::TopBottomPanel::top("status_header")
             .frame(
                 egui::Frame::none()
-                    .fill(colors::BG_PRIMARY)
-                    .inner_margin(egui::Margin::same(18.0)),
+                    .fill(colors::BG_CARD)
+                    .stroke(egui::Stroke::new(1.0_f32, colors::BORDER))
+                    .inner_margin(egui::Margin::symmetric(18.0, 10.0)),
             )
             .show(ctx, |ui| {
-                office_card_frame().show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        if let Some(tex) = &self.logo_hrmj {
-                            ui.add(egui::Image::new(tex).max_height(30.0).maintain_aspect_ratio(true));
-                            ui.add_space(8.0);
-                        }
+                ui.horizontal(|ui| {
+                    if let Some(tex) = &self.logo_hrmj {
+                        ui.add(egui::Image::new(tex).max_height(30.0).maintain_aspect_ratio(true));
+                        ui.add_space(8.0);
+                    }
+                    if let Some(tex) = &self.logo_ims {
+                        ui.add(egui::Image::new(tex).max_height(30.0).maintain_aspect_ratio(true));
+                        ui.add_space(10.0);
+                    }
+                    ui.vertical(|ui| {
                         ui.label(heading_text(
                             concat!("Agente de Notificações  •  v", env!("CARGO_PKG_VERSION")),
-                            17.0,
+                            16.5,
                         ));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("  ✕  ").clicked() {
-                                if let Ok(mut s) = self.show_status_mode.lock() {
-                                    *s = false;
-                                }
-                                self.hide_window(ctx);
-                            }
-                        });
+                        ui.label(
+                            RichText::new("Estação Cliente HRMJ / IMS")
+                                .size(11.5)
+                                .color(colors::TEXT_MUTED),
+                        );
                     });
-                    ui.add_space(10.0);
-                    ui.separator();
-                    ui.add_space(10.0);
-
-                    let active_url = self
-                        .active_server_url
-                        .lock()
-                        .map(|g| g.clone())
-                        .unwrap_or_default();
-                    let (st_txt, st_col) = if is_conn {
-                        (format!("Conectado em {}", active_url), colors::SUCCESS)
-                    } else {
-                        ("Desconectado (procurando servidor Admin na rede...)".to_string(), colors::DANGER)
-                    };
-                    ui.label(RichText::new(st_txt).size(14.0).color(st_col));
-                    ui.add_space(6.0);
-                    ui.label(format!("Estação: {}  |  IP: {}  |  Usuário: {}", hb.hostname, hb.ip_address, hb.logged_user));
-                    ui.add_space(12.0);
-
-                    ui.label("Servidor Principal (use 'auto' para descoberta automática na rede):");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.cfg_url_input)
-                            .hint_text("auto ou ws://IP_DO_SERVIDOR:8080/ws")
-                            .desired_width(f32::INFINITY),
-                    );
-                    ui.add_space(8.0);
-
-                    ui.horizontal(|ui| {
-                        let save_btn = egui::Button::new(
-                            RichText::new("  Salvar e Reconectar  ").color(Color32::WHITE),
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let close_btn = egui::Button::new(
+                            RichText::new("  ✕  ")
+                                .size(14.5)
+                                .color(colors::TEXT_PRIMARY),
                         )
-                        .fill(colors::ACCENT)
+                        .fill(Color32::from_rgb(237, 235, 233))
                         .rounding(Rounding::same(5.0));
-                        if ui.add(save_btn).clicked() {
-                            let new_url = self.cfg_url_input.trim().to_string();
-                            let save_path = client_data_dir().join("client-config.toml");
-                            if let Ok(mut cfg) = self.shared_cfg.lock() {
-                                cfg.server_url = if new_url.is_empty() {
-                                    "auto".to_string()
-                                } else {
-                                    new_url
-                                };
-                                match cfg.save(&save_path) {
-                                    Ok(_) => {
-                                        let next_gen = *self.reconnect_tx.borrow() + 1;
-                                        let _ = self.reconnect_tx.send(next_gen);
-                                        self.cfg_status_msg = Some(
-                                            "Salvo! Reconectando ao servidor...".to_string(),
-                                        );
-                                    }
-                                    Err(e) => {
-                                        self.cfg_status_msg = Some(format!("Erro ao salvar: {}", e));
-                                    }
-                                }
-                            }
-                        }
-
-                        if ui.button("Descobrir Automaticamente").clicked() {
-                            self.cfg_url_input = "auto".to_string();
-                            let save_path = client_data_dir().join("client-config.toml");
-                            if let Ok(mut cfg) = self.shared_cfg.lock() {
-                                cfg.server_url = "auto".to_string();
-                                let _ = cfg.save(&save_path);
-                            }
-                            let next_gen = *self.reconnect_tx.borrow() + 1;
-                            let _ = self.reconnect_tx.send(next_gen);
-                            self.cfg_status_msg = Some(
-                                "Buscando servidor Admin na rede local...".to_string(),
-                            );
-                        }
-
-                        if ui.button("Ocultar para Bandeja").clicked() {
+                        if ui.add(close_btn).on_hover_text("Ocultar para bandeja").clicked() {
                             if let Ok(mut s) = self.show_status_mode.lock() {
                                 *s = false;
                             }
                             self.hide_window(ctx);
                         }
                     });
+                });
+            });
 
-                    if let Some(msg) = &self.cfg_status_msg {
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::none()
+                    .fill(colors::BG_PRIMARY)
+                    .inner_margin(egui::Margin::same(16.0)),
+            )
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    // Card 1: Status e Identificação
+                    office_card_frame().show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(subheading_text("Conexão & Estação", 14.5));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let (st_txt, st_col) = if is_conn {
+                                    ("● Conectado", colors::SUCCESS)
+                                } else {
+                                    ("○ Procurando Admin...", colors::DANGER)
+                                };
+                                ui.label(RichText::new(st_txt).size(13.0).color(st_col));
+                            });
+                        });
+                        ui.add_space(6.0);
+                        ui.separator();
                         ui.add_space(8.0);
-                        ui.label(RichText::new(msg).size(12.5).color(colors::ACCENT));
-                    }
+
+                        egui::Grid::new("client_info_grid")
+                            .spacing([20.0, 6.0])
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("Estação:").color(colors::TEXT_MUTED));
+                                ui.label(subheading_text(&hb.hostname, 13.0));
+                                ui.label(RichText::new("IP Rede:").color(colors::TEXT_MUTED));
+                                ui.label(subheading_text(&hb.ip_address, 13.0));
+                                ui.end_row();
+
+                                ui.label(RichText::new("Usuário:").color(colors::TEXT_MUTED));
+                                ui.label(subheading_text(&hb.logged_user, 13.0));
+                                ui.label(RichText::new("Domínio:").color(colors::TEXT_MUTED));
+                                ui.label(subheading_text(&hb.domain, 13.0));
+                                ui.end_row();
+                            });
+
+                        if is_conn && !active_url.is_empty() {
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(format!("Servidor ativo: {}", active_url))
+                                    .size(12.0)
+                                    .color(colors::SUCCESS),
+                            );
+                        }
+                    });
+
+                    ui.add_space(10.0);
+
+                    // Card 2: Configuração e Ações
+                    office_card_frame().show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.label(subheading_text("Servidor Principal", 14.5));
+                        ui.add_space(6.0);
+
+                        ui.label(
+                            RichText::new("Use 'auto' para descoberta automática na rede 10.172.x.x ou informe ws://IP:8080/ws:")
+                                .size(12.0)
+                                .color(colors::TEXT_MUTED),
+                        );
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.cfg_url_input)
+                                .hint_text("auto ou ws://10.172.x.x:8080/ws")
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.add_space(10.0);
+
+                        ui.horizontal_wrapped(|ui| {
+                            let save_btn = egui::Button::new(
+                                RichText::new("  Salvar e Reconectar  ").color(Color32::WHITE),
+                            )
+                            .fill(colors::ACCENT)
+                            .rounding(Rounding::same(5.0));
+                            if ui.add(save_btn).clicked() {
+                                let new_url = self.cfg_url_input.trim().to_string();
+                                let save_path = client_data_dir().join("client-config.toml");
+                                if let Ok(mut cfg) = self.shared_cfg.lock() {
+                                    cfg.server_url = if new_url.is_empty() {
+                                        "auto".to_string()
+                                    } else {
+                                        new_url
+                                    };
+                                    match cfg.save(&save_path) {
+                                        Ok(_) => {
+                                            let next_gen = *self.reconnect_tx.borrow() + 1;
+                                            let _ = self.reconnect_tx.send(next_gen);
+                                            self.cfg_status_msg =
+                                                Some("Salvo! Reconectando ao servidor...".to_string());
+                                        }
+                                        Err(e) => {
+                                            self.cfg_status_msg = Some(format!("Erro ao salvar: {}", e));
+                                        }
+                                    }
+                                }
+                            }
+
+                            if ui.button("Descobrir na Rede").clicked() {
+                                self.cfg_url_input = "auto".to_string();
+                                let save_path = client_data_dir().join("client-config.toml");
+                                if let Ok(mut cfg) = self.shared_cfg.lock() {
+                                    cfg.server_url = "auto".to_string();
+                                    let _ = cfg.save(&save_path);
+                                }
+                                let next_gen = *self.reconnect_tx.borrow() + 1;
+                                let _ = self.reconnect_tx.send(next_gen);
+                                self.cfg_status_msg =
+                                    Some("Buscando servidor Admin na rede 10.172.x.x...".to_string());
+                            }
+
+                            if ui.button("Testar Popup").clicked() {
+                                let test_notif = NotificationPayload {
+                                    id: "test-local".to_string(),
+                                    title: "Teste de Notificação HRMJ".to_string(),
+                                    message: "O agente de notificações está ativo e funcionando corretamente nesta estação.".to_string(),
+                                    image_base64: None,
+                                    recurrence: shared::models::Recurrence::Once,
+                                    target_scope: shared::models::TargetScope::All,
+                                    created_at: Utc::now(),
+                                    next_run_at: None,
+                                    last_sent_at: Some(Utc::now()),
+                                    active: false,
+                                    sender: "Sistema".to_string(),
+                                };
+                                if let Ok(mut q) = self.queue.lock() {
+                                    q.push_back(test_notif);
+                                }
+                                if let Ok(mut s) = self.show_status_mode.lock() {
+                                    *s = false;
+                                }
+                                play_notification_alert();
+                                self.load_next_from_queue(ctx);
+                            }
+
+                            if ui.button("Ocultar").clicked() {
+                                if let Ok(mut s) = self.show_status_mode.lock() {
+                                    *s = false;
+                                }
+                                self.hide_window(ctx);
+                            }
+
+                            if ui
+                                .button(RichText::new("Encerrar Agente").color(colors::DANGER))
+                                .clicked()
+                            {
+                                std::process::exit(0);
+                            }
+                        });
+
+                        if let Some(msg) = &self.cfg_status_msg {
+                            ui.add_space(8.0);
+                            ui.label(RichText::new(msg).size(12.5).color(colors::ACCENT));
+                        }
+                    });
                 });
             });
     }
@@ -938,14 +1038,19 @@ fn run_client() -> anyhow::Result<()> {
         hwnd_slot.clone(),
     );
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([560.0, 460.0])
+        .with_min_inner_size([420.0, 320.0])
+        .with_position([-3000.0, -3000.0])
+        .with_visible(true)
+        .with_always_on_top()
+        .with_title("Comunicado Corporativo - HRMJ / IMS");
+    if let Some(icon) = load_eframe_icon() {
+        viewport = viewport.with_icon(Arc::new(icon));
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([560.0, 460.0])
-            .with_min_inner_size([420.0, 320.0])
-            .with_position([-3000.0, -3000.0])
-            .with_visible(true)
-            .with_always_on_top()
-            .with_title("Comunicado Corporativo - HRMJ / IMS"),
+        viewport,
         ..Default::default()
     };
 

@@ -1,6 +1,6 @@
 [package]
 name = "admin-panel"
-version = "0.0.9"
+version = "0.0.10"
 edition = "2021"
 
 [dependencies]
@@ -20,3 +20,6 @@ rfd = "0.15"
 raw-window-handle = "0.6"
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 anyhow = "1"
+
+[build-dependencies]
+winres = "0.1"

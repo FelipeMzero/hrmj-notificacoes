@@ -120,6 +120,26 @@ pub fn office_card_frame() -> egui::Frame {
         .inner_margin(egui::Margin::same(18.0))
 }
 
+/// Decodifica o logo HRMJ em IconData (64x64) para a barra de título e barra de tarefas.
+pub fn load_eframe_icon() -> Option<egui::IconData> {
+    let img = image::load_from_memory(LOGO_HRMJ).ok()?;
+    let resized = img.resize_exact(64, 64, image::imageops::FilterType::Lanczos3);
+    let rgba = resized.to_rgba8();
+    Some(egui::IconData {
+        rgba: rgba.into_raw(),
+        width: 64,
+        height: 64,
+    })
+}
+
+/// Decodifica o logo HRMJ em RGBA 32x32 para o ícone da bandeja do sistema.
+pub fn load_tray_rgba() -> Option<(Vec<u8>, u32, u32)> {
+    let img = image::load_from_memory(LOGO_HRMJ).ok()?;
+    let resized = img.resize_exact(32, 32, image::imageops::FilterType::Lanczos3);
+    let rgba = resized.to_rgba8();
+    Some((rgba.into_raw(), 32, 32))
+}
+
 /// Decodifica bytes de imagem (PNG/JPEG/WebP) em uma textura egui.
 pub fn load_texture_from_bytes(ctx: &Context, name: &str, bytes: &[u8]) -> Option<TextureHandle> {
     let img = image::load_from_memory(bytes).ok()?;

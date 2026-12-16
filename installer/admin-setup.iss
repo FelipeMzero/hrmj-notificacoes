@@ -14,6 +14,7 @@ DefaultDirName={autopf}\HRMJ\NotificacoesAdmin
 DefaultGroupName=HRMJ Notificações Admin
 OutputDir=output
 OutputBaseFilename=HRMJ-Notificacoes-Admin-Setup-v{#AppVersion}
+SetupIconFile=..\assets\app.ico
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern

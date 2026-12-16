@@ -14,8 +14,8 @@ use shared::models::{
     Recurrence, StationInfo, TargetScope, TeamInfo,
 };
 use shared::ui_theme::{
-    colors, heading_text, load_texture_from_bytes, office_card_frame, setup_outfit_theme,
-    subheading_text, LOGO_HRMJ, LOGO_IMS,
+    colors, heading_text, load_eframe_icon, load_texture_from_bytes, load_tray_rgba,
+    office_card_frame, setup_outfit_theme, subheading_text, LOGO_HRMJ, LOGO_IMS,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -1650,9 +1650,8 @@ fn resolve_config_path() -> PathBuf {
 }
 
 fn load_tray_icon() -> Option<Icon> {
-    let img = image::load_from_memory(LOGO_HRMJ).ok()?.into_rgba8();
-    let (w, h) = img.dimensions();
-    Icon::from_rgba(img.into_raw(), w, h).ok()
+    let (rgba, w, h) = load_tray_rgba()?;
+    Icon::from_rgba(rgba, w, h).ok()
 }
 
 #[cfg(windows)]
@@ -1766,11 +1765,16 @@ fn run_app() -> anyhow::Result<()> {
         }
     });
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1180.0, 760.0])
+        .with_min_inner_size([920.0, 600.0])
+        .with_title("HRMJ / IMS - Central de Notificações Corporativas");
+    if let Some(icon) = load_eframe_icon() {
+        viewport = viewport.with_icon(Arc::new(icon));
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1180.0, 760.0])
-            .with_min_inner_size([920.0, 600.0])
-            .with_title("HRMJ / IMS - Central de Notificações Corporativas"),
+        viewport,
         ..Default::default()
     };
 
