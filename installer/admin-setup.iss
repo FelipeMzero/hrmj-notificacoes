@@ -36,4 +36,10 @@ Name: "{group}\Central de Notificações Admin"; Filename: "{app}\admin-panel.ex
 Name: "{autodesktop}\Central de Notificações Admin"; Filename: "{app}\admin-panel.exe"; Tasks: desktopicon
 
 [Run]
+Filename: "netsh"; Parameters: "advfirewall firewall add rule name=""HRMJ Notificacoes Admin TCP 8080"" dir=in action=allow protocol=TCP localport=8080"; Flags: runhidden
+Filename: "netsh"; Parameters: "advfirewall firewall add rule name=""HRMJ Notificacoes Admin UDP 8081"" dir=in action=allow protocol=UDP localport=8081"; Flags: runhidden
 Filename: "{app}\admin-panel.exe"; Description: "Iniciar Central de Notificações Admin"; Flags: nowait postinstall skipifsilent
+
+[UninstallRun]
+Filename: "netsh"; Parameters: "advfirewall firewall delete rule name=""HRMJ Notificacoes Admin TCP 8080"""; Flags: runhidden
+Filename: "netsh"; Parameters: "advfirewall firewall delete rule name=""HRMJ Notificacoes Admin UDP 8081"""; Flags: runhidden

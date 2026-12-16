@@ -85,38 +85,85 @@ impl ClientConfig {
     }
 }
 
-/// Descobre automaticamente o servidor Admin na rede local via UDP broadcast (porta 8081).
-async fn discover_admin_ws_url() -> Option<String> {
-    let sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await.ok()?;
-    let _ = sock.set_broadcast(true);
-    let magic = b"HRMJ_NOTIFY_DISCOVER";
-    let _ = sock.send_to(magic, "255.255.255.255:8081").await;
-    let _ = sock.send_to(magic, "127.0.0.1:8081").await;
+/// Retorna todos os IPs IPv4 locais priorizando a faixa corporativa 10.172.x.x (Ethernet/Wi-Fi).
+fn list_lan_ipv4s() -> Vec<std::net::Ipv4Addr> {
+    let mut preferred_10_172 = Vec::new();
+    let mut others = Vec::new();
+    if let Ok(ifaces) = local_ip_address::list_afinet_netifas() {
+        for (_name, ip) in ifaces {
+            if let std::net::IpAddr::V4(v4) = ip {
+                if v4.is_loopback() || v4.is_link_local() {
+                    continue;
+                }
+                let oct = v4.octets();
+                if oct[0] == 10 && oct[1] == 172 {
+                    if !preferred_10_172.contains(&v4) {
+                        preferred_10_172.push(v4);
+                    }
+                } else if !others.contains(&v4) {
+                    others.push(v4);
+                }
+            }
+        }
+    }
+    preferred_10_172.extend(others);
+    preferred_10_172
+}
 
-    let mut buf = [0u8; 512];
-    if let Ok(Ok((len, peer))) = tokio::time::timeout(
-        std::time::Duration::from_millis(1200),
-        sock.recv_from(&mut buf),
-    )
-    .await
-    {
-        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&buf[..len]) {
-            let port = val.get("port").and_then(|p| p.as_u64()).unwrap_or(8080);
-            return Some(format!("ws://{}:{}/ws", peer.ip(), port));
+/// Descobre automaticamente o servidor Admin na rede local (priorizando adaptadores 10.172.x.x).
+async fn discover_admin_ws_url() -> Option<String> {
+    let magic = b"HRMJ_NOTIFY_DISCOVER";
+    let mut bind_ips = list_lan_ipv4s();
+    if bind_ips.is_empty() {
+        bind_ips.push(std::net::Ipv4Addr::UNSPECIFIED);
+    }
+
+    let mut set = tokio::task::JoinSet::new();
+    for ip in bind_ips {
+        set.spawn(async move {
+            let bind_addr = std::net::SocketAddr::new(std::net::IpAddr::V4(ip), 0);
+            let sock = tokio::net::UdpSocket::bind(bind_addr).await.ok()?;
+            let _ = sock.set_broadcast(true);
+
+            let oct = ip.octets();
+            if oct[0] == 10 && oct[1] == 172 {
+                let bcast_16 = format!("10.172.255.255:8081");
+                let _ = sock.send_to(magic, &bcast_16).await;
+            }
+            if !ip.is_unspecified() {
+                let bcast_24 = format!("{}.{}.{}.255:8081", oct[0], oct[1], oct[2]);
+                let _ = sock.send_to(magic, &bcast_24).await;
+            }
+            let _ = sock.send_to(magic, "255.255.255.255:8081").await;
+            let _ = sock.send_to(magic, "127.0.0.1:8081").await;
+
+            let mut buf = [0u8; 512];
+            if let Ok(Ok((len, peer))) = tokio::time::timeout(
+                std::time::Duration::from_millis(1400),
+                sock.recv_from(&mut buf),
+            )
+            .await
+            {
+                if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&buf[..len]) {
+                    let port = val.get("port").and_then(|p| p.as_u64()).unwrap_or(8080);
+                    return Some(format!("ws://{}:{}/ws", peer.ip(), port));
+                }
+            }
+            None
+        });
+    }
+
+    while let Some(res) = set.join_next().await {
+        if let Ok(Some(url)) = res {
+            return Some(url);
         }
     }
     None
 }
 
 fn pick_best_lan_ipv4() -> String {
-    if let Ok(ifaces) = local_ip_address::list_afinet_netifas() {
-        for (_name, ip) in ifaces {
-            if let std::net::IpAddr::V4(v4) = ip {
-                if !v4.is_loopback() && !v4.is_link_local() {
-                    return v4.to_string();
-                }
-            }
-        }
+    if let Some(first) = list_lan_ipv4s().into_iter().next() {
+        return first.to_string();
     }
     local_ip_address::local_ip()
         .map(|ip| ip.to_string())
