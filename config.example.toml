@@ -1,0 +1,10 @@
+[server]
+listen_addr = "0.0.0.0:8080"
+database_path = "notificacoes.db"
+
+[active_directory]
+ldap_url = "ldap://HRMJSER004.hrmj.pa.org:389"
+base_dn = "DC=hrmj,DC=pa,DC=org"
+username = "SEU_USUARIO@hrmj.pa.org"
+password = "SUA_SENHA"
+sync_interval_secs = 300

@@ -1,0 +1,975 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use admin_server::config::AppConfig;
+use admin_server::scheduler::sync_active_directory;
+use admin_server::server::{create_and_dispatch_notification, start_server};
+use admin_server::state::AppState;
+use base64::Engine;
+use chrono::{DateTime, Local, Utc};
+use eframe::egui;
+use egui::{Color32, RichText, Rounding, TextureHandle, Vec2, ViewportCommand};
+use shared::models::{
+    CreateNotificationRequest, NotificationAckInfo, NotificationPayload, OuInfo, Recurrence,
+    StationInfo, TargetScope,
+};
+use shared::ui_theme::{
+    colors, heading_text, load_texture_from_bytes, setup_outfit_theme, subheading_text, LOGO_HRMJ,
+    LOGO_IMS,
+};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use tokio::runtime::Runtime;
+use tray_icon::menu::{Menu, MenuEvent, MenuItem};
+use tray_icon::{Icon, TrayIconBuilder};
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum ActiveTab {
+    Compose,
+    Stations,
+    History,
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum RecurrenceChoice {
+    Once,
+    Hourly,
+    Daily,
+    Weekly,
+    CustomMinutes,
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum TargetChoice {
+    All,
+    OUs,
+    Hosts,
+}
+
+struct AdminPanelApp {
+    rt: Arc<Runtime>,
+    state: AppState,
+    active_tab: ActiveTab,
+
+    // Logos
+    logo_hrmj: Option<TextureHandle>,
+    logo_ims: Option<TextureHandle>,
+    logos_loaded: bool,
+
+    // Cache de dados para UI
+    ous: Vec<OuInfo>,
+    stations: Vec<StationInfo>,
+    notifications: Vec<NotificationPayload>,
+    acks: Vec<NotificationAckInfo>,
+    last_ad_sync: Option<String>,
+    last_refresh: std::time::Instant,
+    status_banner: Arc<Mutex<Option<(String, bool)>>>,
+
+    // Formulário Nova Notificação
+    title: String,
+    message: String,
+    sender_name: String,
+    image_base64: Option<String>,
+    image_preview: Option<TextureHandle>,
+    image_filename: Option<String>,
+    recurrence_choice: RecurrenceChoice,
+    custom_minutes: String,
+    target_choice: TargetChoice,
+    selected_ous: HashSet<String>,
+    selected_hosts: HashSet<String>,
+    target_search: String,
+
+    // Aba Estações
+    station_search: String,
+    station_ou_filter: String,
+    only_online: bool,
+
+    // Aba Histórico
+    selected_notif_for_acks: Option<String>,
+
+    // Bandeja / Segundo Plano
+    egui_ctx_slot: Arc<Mutex<Option<egui::Context>>>,
+    show_requested: Arc<Mutex<bool>>,
+    allow_exit: Arc<Mutex<bool>>,
+}
+
+impl AdminPanelApp {
+    fn new(
+        rt: Arc<Runtime>,
+        state: AppState,
+        egui_ctx_slot: Arc<Mutex<Option<egui::Context>>>,
+        show_requested: Arc<Mutex<bool>>,
+        allow_exit: Arc<Mutex<bool>>,
+    ) -> Self {
+        let current_user = std::env::var("USERNAME").unwrap_or_else(|_| "Admin TI".to_string());
+        let mut app = Self {
+            rt,
+            state,
+            active_tab: ActiveTab::Compose,
+            logo_hrmj: None,
+            logo_ims: None,
+            logos_loaded: false,
+            ous: Vec::new(),
+            stations: Vec::new(),
+            notifications: Vec::new(),
+            acks: Vec::new(),
+            last_ad_sync: None,
+            last_refresh: std::time::Instant::now() - std::time::Duration::from_secs(10),
+            status_banner: Arc::new(Mutex::new(None)),
+            title: String::new(),
+            message: String::new(),
+            sender_name: current_user,
+            image_base64: None,
+            image_preview: None,
+            image_filename: None,
+            recurrence_choice: RecurrenceChoice::Once,
+            custom_minutes: "30".to_string(),
+            target_choice: TargetChoice::All,
+            selected_ous: HashSet::new(),
+            selected_hosts: HashSet::new(),
+            target_search: String::new(),
+            station_search: String::new(),
+            station_ou_filter: String::new(),
+            only_online: false,
+            selected_notif_for_acks: None,
+            egui_ctx_slot,
+            show_requested,
+            allow_exit,
+        };
+        app.refresh_data();
+        app
+    }
+
+    fn refresh_data(&mut self) {
+        let online_hosts = self.rt.block_on(self.state.online_hostnames());
+        self.last_ad_sync = self.rt.block_on(async {
+            self.state.last_ad_sync.read().await.clone()
+        });
+
+        if let Ok(db) = self.state.db.lock() {
+            self.ous = db.list_ous().unwrap_or_default();
+            self.stations = db.list_stations(&online_hosts).unwrap_or_default();
+            self.notifications = db.list_notifications().unwrap_or_default();
+            self.acks = db
+                .list_acks(self.selected_notif_for_acks.as_deref())
+                .unwrap_or_default();
+        }
+        self.last_refresh = std::time::Instant::now();
+    }
+
+    fn set_banner(&self, msg: impl Into<String>, is_error: bool) {
+        if let Ok(mut b) = self.status_banner.lock() {
+            *b = Some((msg.into(), is_error));
+        }
+    }
+
+    fn trigger_ad_sync(&self) {
+        let state = self.state.clone();
+        let banner = self.status_banner.clone();
+        self.rt.spawn(async move {
+            match sync_active_directory(&state).await {
+                Ok((ous, comps)) => {
+                    if let Ok(mut b) = banner.lock() {
+                        *b = Some((
+                            format!("Active Directory sincronizado: {} OUs e {} estações.", ous, comps),
+                            false,
+                        ));
+                    }
+                }
+                Err(e) => {
+                    if let Ok(mut b) = banner.lock() {
+                        *b = Some((format!("Erro ao sincronizar AD: {}", e), true));
+                    }
+                }
+            }
+        });
+    }
+
+    fn pick_image(&mut self, ctx: &egui::Context) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Imagens", &["png", "jpg", "jpeg", "webp"])
+            .pick_file()
+        {
+            match std::fs::read(&path) {
+                Ok(bytes) => {
+                    if let Some(tex) = load_texture_from_bytes(ctx, "preview_img", &bytes) {
+                        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                        self.image_base64 = Some(b64);
+                        self.image_preview = Some(tex);
+                        self.image_filename = path
+                            .file_name()
+                            .map(|s| s.to_string_lossy().to_string());
+                    } else {
+                        self.set_banner("Formato de imagem inválido.", true);
+                    }
+                }
+                Err(e) => {
+                    self.set_banner(format!("Erro ao ler imagem: {}", e), true);
+                }
+            }
+        }
+    }
+
+    fn send_notification(&mut self) {
+        if self.title.trim().is_empty() || self.message.trim().is_empty() {
+            self.set_banner("Preencha o título e a mensagem do aviso.", true);
+            return;
+        }
+
+        let recurrence = match self.recurrence_choice {
+            RecurrenceChoice::Once => Recurrence::Once,
+            RecurrenceChoice::Hourly => Recurrence::Hourly,
+            RecurrenceChoice::Daily => Recurrence::Daily,
+            RecurrenceChoice::Weekly => Recurrence::Weekly,
+            RecurrenceChoice::CustomMinutes => {
+                let mins = self.custom_minutes.trim().parse::<u64>().unwrap_or(30).max(1);
+                Recurrence::CustomMinutes(mins)
+            }
+        };
+
+        let target_scope = match self.target_choice {
+            TargetChoice::All => TargetScope::All,
+            TargetChoice::OUs => {
+                if self.selected_ous.is_empty() {
+                    self.set_banner("Selecione pelo menos uma Unidade Organizacional (OU).", true);
+                    return;
+                }
+                TargetScope::OUs(self.selected_ous.iter().cloned().collect())
+            }
+            TargetChoice::Hosts => {
+                if self.selected_hosts.is_empty() {
+                    self.set_banner("Selecione pelo menos uma estação.", true);
+                    return;
+                }
+                TargetScope::Hosts(self.selected_hosts.iter().cloned().collect())
+            }
+        };
+
+        let req = CreateNotificationRequest {
+            title: self.title.trim().to_string(),
+            message: self.message.trim().to_string(),
+            image_base64: self.image_base64.clone(),
+            recurrence,
+            target_scope,
+            sender: self.sender_name.trim().to_string(),
+        };
+
+        let state = self.state.clone();
+        let banner = self.status_banner.clone();
+        self.rt.spawn(async move {
+            match create_and_dispatch_notification(&state, req).await {
+                Ok(n) => {
+                    if let Ok(mut b) = banner.lock() {
+                        *b = Some((format!("Notificação '{}' enviada com sucesso!", n.title), false));
+                    }
+                }
+                Err(e) => {
+                    if let Ok(mut b) = banner.lock() {
+                        *b = Some((format!("Erro ao enviar notificação: {}", e), true));
+                    }
+                }
+            }
+        });
+
+        self.title.clear();
+        self.message.clear();
+        self.image_base64 = None;
+        self.image_preview = None;
+        self.image_filename = None;
+        self.refresh_data();
+    }
+}
+
+fn fmt_dt(dt: Option<DateTime<Utc>>) -> String {
+    match dt {
+        Some(d) => d.with_timezone(&Local).format("%d/%m/%Y %H:%M").to_string(),
+        None => "-".to_string(),
+    }
+}
+
+impl eframe::App for AdminPanelApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Ok(mut slot) = self.egui_ctx_slot.lock() {
+            if slot.is_none() {
+                *slot = Some(ctx.clone());
+            }
+        }
+
+        // Verifica se usuário pediu para abrir pela bandeja
+        if self.show_requested.lock().map(|mut g| { let v = *g; *g = false; v }).unwrap_or(false) {
+            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+        }
+
+        // Se clicou no X da janela, minimiza para a bandeja em vez de fechar o servidor
+        let close_requested = ctx.input(|i| i.viewport().close_requested());
+        let can_exit = self.allow_exit.lock().map(|g| *g).unwrap_or(false);
+        if close_requested && !can_exit {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        } else if can_exit {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
+
+        if !self.logos_loaded {
+            self.logo_hrmj = load_texture_from_bytes(ctx, "logo_hrmj", LOGO_HRMJ);
+            self.logo_ims = load_texture_from_bytes(ctx, "logo_ims", LOGO_IMS);
+            self.logos_loaded = true;
+        }
+
+        // Atualiza dados a cada 2 segundos para refletir heartbeats e acks em tempo real
+        if self.last_refresh.elapsed().as_secs() >= 2 {
+            self.refresh_data();
+        }
+        ctx.request_repaint_after(std::time::Duration::from_secs(2));
+
+        let online_count = self.stations.iter().filter(|s| s.online).count();
+
+        // Cabeçalho Top Bar
+        egui::TopBottomPanel::top("header")
+            .frame(
+                egui::Frame::none()
+                    .fill(colors::BG_CARD)
+                    .inner_margin(egui::Margin::symmetric(20.0, 12.0)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if let Some(tex) = &self.logo_hrmj {
+                        ui.add(egui::Image::new(tex).max_height(38.0).maintain_aspect_ratio(true));
+                        ui.add_space(10.0);
+                    }
+                    if let Some(tex) = &self.logo_ims {
+                        ui.add(egui::Image::new(tex).max_height(38.0).maintain_aspect_ratio(true));
+                        ui.add_space(14.0);
+                    }
+                    ui.vertical(|ui| {
+                        ui.label(heading_text(
+                            concat!("Central de Notificações Corporativas  v", env!("CARGO_PKG_VERSION")),
+                            20.0,
+                        ));
+                        let sync_txt = self
+                            .last_ad_sync
+                            .as_deref()
+                            .unwrap_or("Sincronizando...");
+                        ui.label(
+                            RichText::new(format!(
+                                "AD: {} OUs | {} Estações ({} Online) | Último sync: {}",
+                                self.ous.len(),
+                                self.stations.len(),
+                                online_count,
+                                sync_txt
+                            ))
+                            .size(12.5)
+                            .color(colors::TEXT_MUTED),
+                        );
+                    });
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .button(RichText::new("Sincronizar AD Agora").size(13.5))
+                            .clicked()
+                        {
+                            self.trigger_ad_sync();
+                        }
+                    });
+                });
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.selectable_value(
+                        &mut self.active_tab,
+                        ActiveTab::Compose,
+                        RichText::new("  Nova Notificação  ").size(14.5),
+                    );
+                    ui.selectable_value(
+                        &mut self.active_tab,
+                        ActiveTab::Stations,
+                        RichText::new(format!("  Estações AD ({})  ", self.stations.len())).size(14.5),
+                    );
+                    ui.selectable_value(
+                        &mut self.active_tab,
+                        ActiveTab::History,
+                        RichText::new(format!("  Agendamentos & Histórico ({})  ", self.notifications.len()))
+                            .size(14.5),
+                    );
+                });
+            });
+
+        // Banner de status opcional
+        let banner_opt = self.status_banner.lock().ok().and_then(|b| b.clone());
+        if let Some((msg, is_err)) = banner_opt {
+            egui::TopBottomPanel::top("banner")
+                .frame(
+                    egui::Frame::none()
+                        .fill(if is_err {
+                            Color32::from_rgb(127, 29, 29)
+                        } else {
+                            Color32::from_rgb(20, 83, 45)
+                        })
+                        .inner_margin(egui::Margin::symmetric(20.0, 6.0)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(msg).color(Color32::WHITE).size(13.5));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Fechar").clicked() {
+                                if let Ok(mut b) = self.status_banner.lock() {
+                                    *b = None;
+                                }
+                            }
+                        });
+                    });
+                });
+        }
+
+        // Conteúdo Principal
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::none()
+                    .fill(colors::BG_PRIMARY)
+                    .inner_margin(egui::Margin::same(20.0)),
+            )
+            .show(ctx, |ui| match self.active_tab {
+                ActiveTab::Compose => self.render_compose_tab(ctx, ui),
+                ActiveTab::Stations => self.render_stations_tab(ui),
+                ActiveTab::History => self.render_history_tab(ui),
+            });
+    }
+}
+
+impl AdminPanelApp {
+    fn render_compose_tab(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.columns(2, |cols| {
+                // Coluna Esquerda: Conteúdo do Aviso e Frequência
+                cols[0].group(|ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(subheading_text("Conteúdo do Aviso", 16.0));
+                    ui.add_space(8.0);
+
+                    ui.label("Título do Aviso:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.title)
+                            .hint_text("Ex: Manutenção Programada no Sistema")
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.add_space(8.0);
+
+                    ui.label("Mensagem:");
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.message)
+                            .hint_text("Digite aqui o comunicado completo para os setores...")
+                            .desired_rows(5)
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.add_space(8.0);
+
+                    ui.label("Remetente:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.sender_name)
+                            .desired_width(220.0),
+                    );
+                    ui.add_space(12.0);
+
+                    ui.label(subheading_text("Foto / Imagem (Opcional)", 15.0));
+                    ui.horizontal(|ui| {
+                        if ui.button("Selecionar Imagem...").clicked() {
+                            self.pick_image(ctx);
+                        }
+                        if self.image_base64.is_some() && ui.button("Remover Imagem").clicked() {
+                            self.image_base64 = None;
+                            self.image_preview = None;
+                            self.image_filename = None;
+                        }
+                        if let Some(name) = &self.image_filename {
+                            ui.label(RichText::new(name).color(colors::TEXT_MUTED).size(12.5));
+                        }
+                    });
+                    if let Some(tex) = &self.image_preview {
+                        ui.add_space(6.0);
+                        ui.add(
+                            egui::Image::new(tex)
+                                .max_size(Vec2::new(320.0, 160.0))
+                                .maintain_aspect_ratio(true)
+                                .rounding(Rounding::same(6.0)),
+                        );
+                    }
+
+                    ui.add_space(14.0);
+                    ui.label(subheading_text("Frequência de Exibição", 15.0));
+                    ui.radio_value(&mut self.recurrence_choice, RecurrenceChoice::Once, "Único (Imediato)");
+                    ui.radio_value(&mut self.recurrence_choice, RecurrenceChoice::Hourly, "De hora em hora");
+                    ui.radio_value(&mut self.recurrence_choice, RecurrenceChoice::Daily, "De dia em dia (Diário)");
+                    ui.radio_value(&mut self.recurrence_choice, RecurrenceChoice::Weekly, "De semana em semana (Semanal)");
+                    ui.horizontal(|ui| {
+                        ui.radio_value(
+                            &mut self.recurrence_choice,
+                            RecurrenceChoice::CustomMinutes,
+                            "Personalizado a cada",
+                        );
+                        ui.add_enabled(
+                            self.recurrence_choice == RecurrenceChoice::CustomMinutes,
+                            egui::TextEdit::singleline(&mut self.custom_minutes).desired_width(50.0),
+                        );
+                        ui.label("minuto(s)");
+                    });
+
+                    ui.add_space(16.0);
+                    let send_btn = egui::Button::new(
+                        RichText::new("  Enviar Notificação Agora  ")
+                            .size(15.0)
+                            .color(Color32::WHITE),
+                    )
+                    .fill(colors::ACCENT)
+                    .rounding(Rounding::same(8.0))
+                    .min_size(Vec2::new(220.0, 38.0));
+
+                    if ui.add(send_btn).clicked() {
+                        self.send_notification();
+                    }
+                });
+
+                // Coluna Direita: Seleção de Alvos (AD)
+                cols[1].group(|ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(subheading_text("Destinatários (Active Directory)", 16.0));
+                    ui.add_space(8.0);
+
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut self.target_choice, TargetChoice::All, "Todas as estações");
+                        ui.radio_value(&mut self.target_choice, TargetChoice::OUs, "Por Setor (OU)");
+                        ui.radio_value(&mut self.target_choice, TargetChoice::Hosts, "Por Máquina");
+                    });
+                    ui.add_space(8.0);
+
+                    if self.target_choice == TargetChoice::All {
+                        ui.label(
+                            RichText::new(format!(
+                                "O aviso será enviado para todas as {} estações cadastradas ({} online agora).",
+                                self.stations.len(),
+                                self.stations.iter().filter(|s| s.online).count()
+                            ))
+                            .color(colors::TEXT_MUTED),
+                        );
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.label("Buscar:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.target_search)
+                                    .hint_text("Filtrar...")
+                                    .desired_width(220.0),
+                            );
+                            if ui.small_button("Limpar seleção").clicked() {
+                                self.selected_ous.clear();
+                                self.selected_hosts.clear();
+                            }
+                        });
+                        ui.add_space(6.0);
+                        let q = self.target_search.to_lowercase();
+
+                        egui::ScrollArea::vertical()
+                            .id_salt("target_picker_scroll")
+                            .max_height(400.0)
+                            .show(ui, |ui| {
+                                if self.target_choice == TargetChoice::OUs {
+                                    for ou in &self.ous {
+                                        if !q.is_empty()
+                                            && !ou.name.to_lowercase().contains(&q)
+                                            && !ou.distinguished_name.to_lowercase().contains(&q)
+                                        {
+                                            continue;
+                                        }
+                                        let mut checked =
+                                            self.selected_ous.contains(&ou.distinguished_name);
+                                        let label = format!(
+                                            "{} ({})",
+                                            ou.name, ou.distinguished_name
+                                        );
+                                        if ui.checkbox(&mut checked, label).changed() {
+                                            if checked {
+                                                self.selected_ous
+                                                    .insert(ou.distinguished_name.clone());
+                                            } else {
+                                                self.selected_ous.remove(&ou.distinguished_name);
+                                            }
+                                        }
+                                    }
+                                } else if self.target_choice == TargetChoice::Hosts {
+                                    for st in &self.stations {
+                                        if !q.is_empty()
+                                            && !st.hostname.to_lowercase().contains(&q)
+                                            && !st.logged_user.to_lowercase().contains(&q)
+                                            && !st.ip_address.to_lowercase().contains(&q)
+                                            && !st.ou_name.to_lowercase().contains(&q)
+                                        {
+                                            continue;
+                                        }
+                                        let mut checked = self.selected_hosts.contains(&st.hostname);
+                                        let status = if st.online { "Online" } else { "Offline" };
+                                        let user_txt = if st.logged_user.is_empty() {
+                                            "-"
+                                        } else {
+                                            &st.logged_user
+                                        };
+                                        let ip_txt = if st.ip_address.is_empty() {
+                                            "-"
+                                        } else {
+                                            &st.ip_address
+                                        };
+                                        let label = format!(
+                                            "[{}] {} | IP: {} | Usuário: {} | OU: {}",
+                                            status, st.hostname, ip_txt, user_txt, st.ou_name
+                                        );
+                                        if ui.checkbox(&mut checked, label).changed() {
+                                            if checked {
+                                                self.selected_hosts.insert(st.hostname.clone());
+                                            } else {
+                                                self.selected_hosts.remove(&st.hostname);
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                    }
+                });
+            });
+        });
+    }
+
+    fn render_stations_tab(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Buscar:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.station_search)
+                    .hint_text("Hostname, IP, usuário ou OU...")
+                    .desired_width(240.0),
+            );
+            ui.add_space(10.0);
+            ui.checkbox(&mut self.only_online, "Somente Online");
+            ui.add_space(10.0);
+
+            egui::ComboBox::from_label("OU")
+                .selected_text(if self.station_ou_filter.is_empty() {
+                    "Todas as OUs".to_string()
+                } else {
+                    self.station_ou_filter.clone()
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.station_ou_filter, String::new(), "Todas as OUs");
+                    for ou in &self.ous {
+                        ui.selectable_value(
+                            &mut self.station_ou_filter,
+                            ou.name.clone(),
+                            &ou.name,
+                        );
+                    }
+                });
+        });
+        ui.add_space(10.0);
+
+        let q = self.station_search.to_lowercase();
+        let filtered: Vec<&StationInfo> = self
+            .stations
+            .iter()
+            .filter(|st| {
+                if self.only_online && !st.online {
+                    return false;
+                }
+                if !self.station_ou_filter.is_empty() && st.ou_name != self.station_ou_filter {
+                    return false;
+                }
+                if !q.is_empty() {
+                    let hay = format!(
+                        "{} {} {} {} {}",
+                        st.hostname, st.ip_address, st.logged_user, st.ou_name, st.ou_dn
+                    )
+                    .to_lowercase();
+                    if !hay.contains(&q) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+
+        ui.label(
+            RichText::new(format!("Exibindo {} estação(ões)", filtered.len()))
+                .color(colors::TEXT_MUTED)
+                .size(12.5),
+        );
+        ui.add_space(6.0);
+
+        egui::ScrollArea::both().show(ui, |ui| {
+            egui::Grid::new("stations_grid")
+                .striped(true)
+                .spacing([16.0, 8.0])
+                .show(ui, |ui| {
+                    ui.label(subheading_text("Status", 13.5));
+                    ui.label(subheading_text("Hostname", 13.5));
+                    ui.label(subheading_text("IP", 13.5));
+                    ui.label(subheading_text("Usuário Conectado", 13.5));
+                    ui.label(subheading_text("Setor (OU)", 13.5));
+                    ui.label(subheading_text("Sistema", 13.5));
+                    ui.label(subheading_text("Último Contato", 13.5));
+                    ui.end_row();
+
+                    for st in filtered {
+                        let (st_label, st_color) = if st.online {
+                            ("Online", colors::SUCCESS)
+                        } else {
+                            ("Offline", colors::TEXT_MUTED)
+                        };
+                        ui.label(RichText::new(st_label).color(st_color));
+                        ui.label(RichText::new(&st.hostname).color(colors::TEXT_PRIMARY));
+                        ui.label(if st.ip_address.is_empty() { "-" } else { &st.ip_address });
+                        ui.label(if st.logged_user.is_empty() { "-" } else { &st.logged_user });
+                        ui.label(&st.ou_name);
+                        ui.label(&st.os);
+                        ui.label(fmt_dt(st.last_seen));
+                        ui.end_row();
+                    }
+                });
+        });
+    }
+
+    fn render_history_tab(&mut self, ui: &mut egui::Ui) {
+        ui.columns(2, |cols| {
+            cols[0].group(|ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(subheading_text("Notificações e Agendamentos", 16.0));
+                ui.add_space(8.0);
+
+                let mut action_toggle: Option<(String, bool)> = None;
+                let mut action_delete: Option<String> = None;
+
+                egui::ScrollArea::vertical()
+                    .id_salt("notif_hist_scroll")
+                    .max_height(500.0)
+                    .show(ui, |ui| {
+                        for n in &self.notifications {
+                            ui.group(|ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.label(subheading_text(&n.title, 14.5));
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let (badge, color) = if n.active {
+                                                ("Ativo", colors::SUCCESS)
+                                            } else {
+                                                ("Concluído/Pausado", colors::TEXT_MUTED)
+                                            };
+                                            ui.label(RichText::new(badge).color(color).size(12.0));
+                                        },
+                                    );
+                                });
+                                ui.label(RichText::new(&n.message).color(colors::TEXT_MUTED).size(13.0));
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Frequência: {} | Alvo: {} | Último envio: {} | Próximo: {}",
+                                        n.recurrence.label(),
+                                        n.target_scope.label(),
+                                        fmt_dt(n.last_sent_at),
+                                        fmt_dt(n.next_run_at)
+                                    ))
+                                    .size(11.5)
+                                    .color(colors::TEXT_MUTED),
+                                );
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    if ui.small_button("Ver Leituras").clicked() {
+                                        self.selected_notif_for_acks = Some(n.id.clone());
+                                    }
+                                    if n.recurrence != Recurrence::Once {
+                                        let lbl = if n.active { "Pausar" } else { "Retomar" };
+                                        if ui.small_button(lbl).clicked() {
+                                            action_toggle = Some((n.id.clone(), !n.active));
+                                        }
+                                    }
+                                    if ui
+                                        .small_button(RichText::new("Excluir").color(colors::DANGER))
+                                        .clicked()
+                                    {
+                                        action_delete = Some(n.id.clone());
+                                    }
+                                });
+                            });
+                            ui.add_space(6.0);
+                        }
+                    });
+
+                if let Some((id, active)) = action_toggle {
+                    if let Ok(db) = self.state.db.lock() {
+                        let _ = db.set_notification_active(&id, active);
+                    }
+                    self.refresh_data();
+                }
+                if let Some(id) = action_delete {
+                    if let Ok(db) = self.state.db.lock() {
+                        let _ = db.delete_notification(&id);
+                    }
+                    if self.selected_notif_for_acks.as_deref() == Some(&id) {
+                        self.selected_notif_for_acks = None;
+                    }
+                    self.refresh_data();
+                }
+            });
+
+            cols[1].group(|ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(subheading_text("Confirmações de Leitura (Ciente)", 16.0));
+                    if self.selected_notif_for_acks.is_some()
+                        && ui.small_button("Mostrar Todas").clicked()
+                    {
+                        self.selected_notif_for_acks = None;
+                        self.refresh_data();
+                    }
+                });
+                ui.add_space(8.0);
+
+                egui::ScrollArea::vertical()
+                    .id_salt("acks_scroll")
+                    .max_height(500.0)
+                    .show(ui, |ui| {
+                        if self.acks.is_empty() {
+                            ui.label(
+                                RichText::new("Nenhuma confirmação registrada ainda.")
+                                    .color(colors::TEXT_MUTED),
+                            );
+                        } else {
+                            egui::Grid::new("acks_grid")
+                                .striped(true)
+                                .spacing([14.0, 6.0])
+                                .show(ui, |ui| {
+                                    ui.label(subheading_text("Hostname", 13.0));
+                                    ui.label(subheading_text("Usuário", 13.0));
+                                    ui.label(subheading_text("Confirmado em", 13.0));
+                                    ui.end_row();
+
+                                    for a in &self.acks {
+                                        ui.label(&a.hostname);
+                                        ui.label(&a.logged_user);
+                                        ui.label(fmt_dt(Some(a.ack_at)));
+                                        ui.end_row();
+                                    }
+                                });
+                        }
+                    });
+            });
+        });
+    }
+}
+
+fn resolve_config_path() -> PathBuf {
+    if let Some(arg) = std::env::args().nth(1) {
+        return PathBuf::from(arg);
+    }
+    let cwd = PathBuf::from("config.toml");
+    if cwd.exists() {
+        return cwd;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            let beside_exe = parent.join("config.toml");
+            if beside_exe.exists() {
+                return beside_exe;
+            }
+        }
+    }
+    cwd
+}
+
+fn load_tray_icon() -> Option<Icon> {
+    let img = image::load_from_memory(LOGO_HRMJ).ok()?.into_rgba8();
+    let (w, h) = img.dimensions();
+    Icon::from_rgba(img.into_raw(), w, h).ok()
+}
+
+fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt::init();
+
+    let config_path = resolve_config_path();
+    let config = AppConfig::load_from_file(&config_path)?;
+
+    let rt = Arc::new(Runtime::new()?);
+    let state = rt.block_on(start_server(config))?;
+
+    let egui_ctx_slot: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
+    let show_requested = Arc::new(Mutex::new(false));
+    let allow_exit = Arc::new(Mutex::new(false));
+
+    // Ícone na bandeja do Windows para manter o servidor em 2º plano ao fechar a janela
+    let tray_menu = Menu::new();
+    let item_open = MenuItem::new("Abrir Painel", true, None);
+    let item_exit = MenuItem::new("Sair (Encerrar Servidor)", true, None);
+    let open_id = item_open.id().clone();
+    let exit_id = item_exit.id().clone();
+    let _ = tray_menu.append(&item_open);
+    let _ = tray_menu.append(&item_exit);
+
+    let _tray_icon = load_tray_icon().and_then(|icon| {
+        TrayIconBuilder::new()
+            .with_menu(Box::new(tray_menu))
+            .with_tooltip("HRMJ / IMS - Central de Notificações (Admin)")
+            .with_icon(icon)
+            .build()
+            .ok()
+    });
+
+    let tray_ctx = egui_ctx_slot.clone();
+    let tray_show = show_requested.clone();
+    let tray_exit = allow_exit.clone();
+    std::thread::spawn(move || {
+        while let Ok(event) = MenuEvent::receiver().recv() {
+            if event.id == open_id {
+                if let Ok(mut s) = tray_show.lock() {
+                    *s = true;
+                }
+                if let Ok(slot) = tray_ctx.lock() {
+                    if let Some(ctx) = slot.as_ref() {
+                        ctx.request_repaint();
+                    }
+                }
+            } else if event.id == exit_id {
+                if let Ok(mut e) = tray_exit.lock() {
+                    *e = true;
+                }
+                if let Ok(slot) = tray_ctx.lock() {
+                    if let Some(ctx) = slot.as_ref() {
+                        ctx.request_repaint();
+                    }
+                }
+                break;
+            }
+        }
+    });
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1180.0, 760.0])
+            .with_min_inner_size([920.0, 600.0])
+            .with_title("HRMJ / IMS - Central de Notificações Corporativas"),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "HRMJ Notificações Admin",
+        options,
+        Box::new(move |cc| {
+            setup_outfit_theme(&cc.egui_ctx);
+            Ok(Box::new(AdminPanelApp::new(
+                rt,
+                state,
+                egui_ctx_slot,
+                show_requested,
+                allow_exit,
+            )))
+        }),
+    )
+    .map_err(|e| anyhow::anyhow!("Erro na interface nativa: {}", e))?;
+
+    Ok(())
+}
