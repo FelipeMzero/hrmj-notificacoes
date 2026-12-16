@@ -8,6 +8,7 @@ use base64::Engine;
 use chrono::{DateTime, Local, Utc};
 use eframe::egui;
 use egui::{Color32, RichText, Rounding, TextureHandle, Vec2, ViewportCommand};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use shared::models::{
     CreateNotificationRequest, NotificationAckInfo, NotificationPayload, OuInfo, Recurrence,
     StationInfo, TargetScope,
@@ -18,16 +19,18 @@ use shared::ui_theme::{
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::runtime::Runtime;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
-use tray_icon::{Icon, TrayIconBuilder};
+use tray_icon::{Icon, MouseButton, TrayIconBuilder, TrayIconEvent};
 
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum ActiveTab {
     Compose,
     Stations,
     History,
+    Settings,
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -62,6 +65,7 @@ struct AdminPanelApp {
     notifications: Vec<NotificationPayload>,
     acks: Vec<NotificationAckInfo>,
     last_ad_sync: Option<String>,
+    last_ad_error: Option<String>,
     last_refresh: std::time::Instant,
     status_banner: Arc<Mutex<Option<(String, bool)>>>,
 
@@ -87,8 +91,16 @@ struct AdminPanelApp {
     // Aba Histórico
     selected_notif_for_acks: Option<String>,
 
+    // Aba Configurações AD
+    cfg_ldap_url: String,
+    cfg_base_dn: String,
+    cfg_username: String,
+    cfg_password: String,
+    cfg_sync_interval: String,
+
     // Bandeja / Segundo Plano
     egui_ctx_slot: Arc<Mutex<Option<egui::Context>>>,
+    hwnd_slot: Arc<AtomicIsize>,
     show_requested: Arc<Mutex<bool>>,
     allow_exit: Arc<Mutex<bool>>,
 }
@@ -98,10 +110,12 @@ impl AdminPanelApp {
         rt: Arc<Runtime>,
         state: AppState,
         egui_ctx_slot: Arc<Mutex<Option<egui::Context>>>,
+        hwnd_slot: Arc<AtomicIsize>,
         show_requested: Arc<Mutex<bool>>,
         allow_exit: Arc<Mutex<bool>>,
     ) -> Self {
         let current_user = std::env::var("USERNAME").unwrap_or_else(|_| "Admin TI".to_string());
+        let ad_cfg = rt.block_on(async { state.config.read().await.active_directory.clone() });
         let mut app = Self {
             rt,
             state,
@@ -114,6 +128,7 @@ impl AdminPanelApp {
             notifications: Vec::new(),
             acks: Vec::new(),
             last_ad_sync: None,
+            last_ad_error: None,
             last_refresh: std::time::Instant::now() - std::time::Duration::from_secs(10),
             status_banner: Arc::new(Mutex::new(None)),
             title: String::new(),
@@ -132,7 +147,13 @@ impl AdminPanelApp {
             station_ou_filter: String::new(),
             only_online: false,
             selected_notif_for_acks: None,
+            cfg_ldap_url: ad_cfg.ldap_url,
+            cfg_base_dn: ad_cfg.base_dn,
+            cfg_username: ad_cfg.username,
+            cfg_password: ad_cfg.password,
+            cfg_sync_interval: ad_cfg.sync_interval_secs.to_string(),
             egui_ctx_slot,
+            hwnd_slot,
             show_requested,
             allow_exit,
         };
@@ -142,9 +163,14 @@ impl AdminPanelApp {
 
     fn refresh_data(&mut self) {
         let online_hosts = self.rt.block_on(self.state.online_hostnames());
-        self.last_ad_sync = self.rt.block_on(async {
-            self.state.last_ad_sync.read().await.clone()
+        let (sync, err) = self.rt.block_on(async {
+            (
+                self.state.last_ad_sync.read().await.clone(),
+                self.state.last_ad_error.read().await.clone(),
+            )
         });
+        self.last_ad_sync = sync;
+        self.last_ad_error = err;
 
         if let Ok(db) = self.state.db.lock() {
             self.ous = db.list_ous().unwrap_or_default();
@@ -288,10 +314,17 @@ fn fmt_dt(dt: Option<DateTime<Utc>>) -> String {
 }
 
 impl eframe::App for AdminPanelApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         if let Ok(mut slot) = self.egui_ctx_slot.lock() {
             if slot.is_none() {
                 *slot = Some(ctx.clone());
+            }
+        }
+        if self.hwnd_slot.load(Ordering::Relaxed) == 0 {
+            if let Ok(handle) = frame.window_handle() {
+                if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+                    self.hwnd_slot.store(win32.hwnd.get(), Ordering::Relaxed);
+                }
             }
         }
 
@@ -349,20 +382,29 @@ impl eframe::App for AdminPanelApp {
                             concat!("Central de Notificações Corporativas  v", env!("CARGO_PKG_VERSION")),
                             20.0,
                         ));
-                        let sync_txt = self
-                            .last_ad_sync
-                            .as_deref()
-                            .unwrap_or("Sincronizando...");
+                        let sync_txt = if let Some(err) = &self.last_ad_error {
+                            format!("Erro AD: {} (ver aba Configurações AD)", err)
+                        } else {
+                            format!(
+                                "Último sync: {}",
+                                self.last_ad_sync.as_deref().unwrap_or("Sincronizando...")
+                            )
+                        };
+                        let sync_color = if self.last_ad_error.is_some() {
+                            colors::WARNING
+                        } else {
+                            colors::TEXT_MUTED
+                        };
                         ui.label(
                             RichText::new(format!(
-                                "AD: {} OUs | {} Estações ({} Online) | Último sync: {}",
+                                "AD: {} OUs | {} Estações ({} Online) | {}",
                                 self.ous.len(),
                                 self.stations.len(),
                                 online_count,
                                 sync_txt
                             ))
                             .size(12.5)
-                            .color(colors::TEXT_MUTED),
+                            .color(sync_color),
                         );
                     });
 
@@ -393,6 +435,11 @@ impl eframe::App for AdminPanelApp {
                         ActiveTab::History,
                         RichText::new(format!("  Agendamentos & Histórico ({})  ", self.notifications.len()))
                             .size(14.5),
+                    );
+                    ui.selectable_value(
+                        &mut self.active_tab,
+                        ActiveTab::Settings,
+                        RichText::new("  Configurações AD  ").size(14.5),
                     );
                 });
             });
@@ -435,6 +482,7 @@ impl eframe::App for AdminPanelApp {
                 ActiveTab::Compose => self.render_compose_tab(ctx, ui),
                 ActiveTab::Stations => self.render_stations_tab(ui),
                 ActiveTab::History => self.render_history_tab(ui),
+                ActiveTab::Settings => self.render_settings_tab(ui),
             });
     }
 }
@@ -861,6 +909,80 @@ impl AdminPanelApp {
             });
         });
     }
+
+    fn render_settings_tab(&mut self, ui: &mut egui::Ui) {
+        ui.group(|ui| {
+            ui.set_max_width(640.0);
+            ui.label(subheading_text("Configurações do Active Directory (LDAP)", 16.0));
+            ui.add_space(8.0);
+
+            ui.label("URL do Servidor LDAP:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.cfg_ldap_url)
+                    .hint_text("ldap://HRMJSER004.hrmj.pa.org:389")
+                    .desired_width(f32::INFINITY),
+            );
+            ui.add_space(6.0);
+
+            ui.label("Base DN:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.cfg_base_dn)
+                    .hint_text("DC=hrmj,DC=pa,DC=org")
+                    .desired_width(f32::INFINITY),
+            );
+            ui.add_space(6.0);
+
+            ui.label("Usuário AD (ex: glpi.server@hrmj.pa.org):");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.cfg_username)
+                    .desired_width(f32::INFINITY),
+            );
+            ui.add_space(6.0);
+
+            ui.label("Senha AD:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.cfg_password)
+                    .password(true)
+                    .desired_width(f32::INFINITY),
+            );
+            ui.add_space(6.0);
+
+            ui.label("Intervalo de sincronização (segundos):");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.cfg_sync_interval)
+                    .desired_width(120.0),
+            );
+            ui.add_space(12.0);
+
+            let save_btn = egui::Button::new(
+                RichText::new("  Salvar e Sincronizar AD  ")
+                    .size(14.5)
+                    .color(Color32::WHITE),
+            )
+            .fill(colors::ACCENT)
+            .rounding(Rounding::same(6.0));
+
+            if ui.add(save_btn).clicked() {
+                let interval = self.cfg_sync_interval.trim().parse::<u64>().unwrap_or(300).max(30);
+                let mut updated = self.rt.block_on(async { self.state.config.read().await.clone() });
+                updated.active_directory.ldap_url = self.cfg_ldap_url.trim().to_string();
+                updated.active_directory.base_dn = self.cfg_base_dn.trim().to_string();
+                updated.active_directory.username = self.cfg_username.trim().to_string();
+                updated.active_directory.password = self.cfg_password.clone();
+                updated.active_directory.sync_interval_secs = interval;
+
+                let save_path = app_data_dir().join("config.toml");
+                if let Err(e) = updated.save_to_file(&save_path) {
+                    self.set_banner(format!("Erro ao salvar config.toml: {}", e), true);
+                } else {
+                    self.rt.block_on(async {
+                        *self.state.config.write().await = updated;
+                    });
+                    self.trigger_ad_sync();
+                }
+            }
+        });
+    }
 }
 
 fn resolve_config_path() -> PathBuf {
@@ -892,6 +1014,26 @@ fn load_tray_icon() -> Option<Icon> {
     Icon::from_rgba(img.into_raw(), w, h).ok()
 }
 
+#[cfg(windows)]
+fn show_window_win32(hwnd_val: isize) {
+    if hwnd_val == 0 {
+        return;
+    }
+    unsafe {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+        };
+        let hwnd = hwnd_val as HWND;
+        ShowWindow(hwnd, SW_SHOW);
+        ShowWindow(hwnd, SW_RESTORE);
+        SetForegroundWindow(hwnd);
+    }
+}
+
+#[cfg(not(windows))]
+fn show_window_win32(_hwnd_val: isize) {}
+
 fn run_app() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
 
@@ -902,6 +1044,7 @@ fn run_app() -> anyhow::Result<()> {
     let state = rt.block_on(start_server(config))?;
 
     let egui_ctx_slot: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
+    let hwnd_slot = Arc::new(AtomicIsize::new(0));
     let show_requested = Arc::new(Mutex::new(false));
     let allow_exit = Arc::new(Mutex::new(false));
 
@@ -923,7 +1066,9 @@ fn run_app() -> anyhow::Result<()> {
             .ok()
     });
 
+    // Thread para menu da bandeja
     let tray_ctx = egui_ctx_slot.clone();
+    let tray_hwnd = hwnd_slot.clone();
     let tray_show = show_requested.clone();
     let tray_exit = allow_exit.clone();
     std::thread::spawn(move || {
@@ -932,8 +1077,11 @@ fn run_app() -> anyhow::Result<()> {
                 if let Ok(mut s) = tray_show.lock() {
                     *s = true;
                 }
+                show_window_win32(tray_hwnd.load(Ordering::Relaxed));
                 if let Ok(slot) = tray_ctx.lock() {
                     if let Some(ctx) = slot.as_ref() {
+                        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(ViewportCommand::Focus);
                         ctx.request_repaint();
                     }
                 }
@@ -941,12 +1089,38 @@ fn run_app() -> anyhow::Result<()> {
                 if let Ok(mut e) = tray_exit.lock() {
                     *e = true;
                 }
-                if let Ok(slot) = tray_ctx.lock() {
+                std::process::exit(0);
+            }
+        }
+    });
+
+    // Thread para clique esquerdo / duplo clique no ícone da bandeja
+    let click_ctx = egui_ctx_slot.clone();
+    let click_hwnd = hwnd_slot.clone();
+    let click_show = show_requested.clone();
+    std::thread::spawn(move || {
+        while let Ok(ev) = TrayIconEvent::receiver().recv() {
+            if matches!(
+                ev,
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    ..
+                } | TrayIconEvent::DoubleClick {
+                    button: MouseButton::Left,
+                    ..
+                }
+            ) {
+                if let Ok(mut s) = click_show.lock() {
+                    *s = true;
+                }
+                show_window_win32(click_hwnd.load(Ordering::Relaxed));
+                if let Ok(slot) = click_ctx.lock() {
                     if let Some(ctx) = slot.as_ref() {
+                        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(ViewportCommand::Focus);
                         ctx.request_repaint();
                     }
                 }
-                break;
             }
         }
     });
@@ -968,6 +1142,7 @@ fn run_app() -> anyhow::Result<()> {
                 rt,
                 state,
                 egui_ctx_slot,
+                hwnd_slot,
                 show_requested,
                 allow_exit,
             )))

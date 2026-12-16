@@ -7,7 +7,14 @@ use tracing::{info, warn};
 
 /// Sincroniza OUs e Computadores com o Active Directory.
 pub async fn sync_active_directory(state: &AppState) -> anyhow::Result<(usize, usize)> {
-    let result = ad::fetch_ad_directory(&state.config.active_directory).await?;
+    let ad_cfg = { state.config.read().await.active_directory.clone() };
+    let result = match ad::fetch_ad_directory(&ad_cfg).await {
+        Ok(r) => r,
+        Err(e) => {
+            *state.last_ad_error.write().await = Some(format!("{:#}", e));
+            return Err(e);
+        }
+    };
     let ou_count = result.ous.len();
     let st_count = result.stations.len();
 
@@ -22,6 +29,7 @@ pub async fn sync_active_directory(state: &AppState) -> anyhow::Result<(usize, u
 
     let now_str = Utc::now().format("%d/%m/%Y %H:%M:%S").to_string();
     *state.last_ad_sync.write().await = Some(now_str);
+    *state.last_ad_error.write().await = None;
 
     Ok((ou_count, st_count))
 }
@@ -95,8 +103,16 @@ pub fn spawn_background_tasks(state: AppState) {
     // Task 1: Sincronização AD periódica
     let ad_state = state.clone();
     tokio::spawn(async move {
-        let interval_secs = ad_state.config.active_directory.sync_interval_secs.max(30);
         loop {
+            let interval_secs = {
+                ad_state
+                    .config
+                    .read()
+                    .await
+                    .active_directory
+                    .sync_interval_secs
+                    .max(30)
+            };
             if let Err(e) = sync_active_directory(&ad_state).await {
                 ad::log_ad_warning(&e);
             }
