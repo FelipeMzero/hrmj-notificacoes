@@ -116,7 +116,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "admin-panel"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "admin-server",
  "anyhow",
@@ -136,7 +136,7 @@ dependencies = [
 
 [[package]]
 name = "admin-server"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -839,7 +839,7 @@ dependencies = [
 
 [[package]]
 name = "client-agent"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -848,6 +848,7 @@ dependencies = [
  "futures-util",
  "image",
  "local-ip-address",
+ "rfd",
  "serde",
  "serde_json",
  "shared",
@@ -4105,7 +4106,7 @@ dependencies = [
 
 [[package]]
 name = "shared"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "base64",
  "chrono",

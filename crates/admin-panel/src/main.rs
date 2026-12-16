@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use admin_server::config::AppConfig;
+use admin_server::config::{app_data_dir, AppConfig};
 use admin_server::scheduler::sync_active_directory;
 use admin_server::server::{create_and_dispatch_notification, start_server};
 use admin_server::state::AppState;
@@ -867,6 +867,10 @@ fn resolve_config_path() -> PathBuf {
     if let Some(arg) = std::env::args().nth(1) {
         return PathBuf::from(arg);
     }
+    let user_cfg = app_data_dir().join("config.toml");
+    if user_cfg.exists() {
+        return user_cfg;
+    }
     let cwd = PathBuf::from("config.toml");
     if cwd.exists() {
         return cwd;
@@ -879,7 +883,7 @@ fn resolve_config_path() -> PathBuf {
             }
         }
     }
-    cwd
+    user_cfg
 }
 
 fn load_tray_icon() -> Option<Icon> {
@@ -888,11 +892,11 @@ fn load_tray_icon() -> Option<Icon> {
     Icon::from_rgba(img.into_raw(), w, h).ok()
 }
 
-fn main() -> anyhow::Result<()> {
+fn run_app() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
 
     let config_path = resolve_config_path();
-    let config = AppConfig::load_from_file(&config_path)?;
+    let config = AppConfig::load_or_default(&config_path);
 
     let rt = Arc::new(Runtime::new()?);
     let state = rt.block_on(start_server(config))?;
@@ -972,4 +976,18 @@ fn main() -> anyhow::Result<()> {
     .map_err(|e| anyhow::anyhow!("Erro na interface nativa: {}", e))?;
 
     Ok(())
+}
+
+fn main() {
+    if let Err(err) = run_app() {
+        let msg = format!("Falha ao iniciar Central de Notificações Admin:\n\n{:#}", err);
+        let log_path = app_data_dir().join("error.log");
+        let _ = std::fs::write(&log_path, &msg);
+        rfd::MessageDialog::new()
+            .set_title("Erro - Central de Notificações HRMJ")
+            .set_level(rfd::MessageLevel::Error)
+            .set_description(&msg)
+            .show();
+        std::process::exit(1);
+    }
 }

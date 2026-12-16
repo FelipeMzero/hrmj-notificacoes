@@ -44,6 +44,9 @@ fn extract_ou_name(ou_dn: &str) -> String {
 
 /// Conecta no Active Directory via LDAP e busca OUs e Computadores.
 pub async fn fetch_ad_directory(cfg: &AdConfig) -> Result<AdSyncResult> {
+    if cfg.username.trim().is_empty() || cfg.password.trim().is_empty() {
+        anyhow::bail!("Credenciais do Active Directory não configuradas.");
+    }
     let (conn, mut ldap) = LdapConnAsync::new(&cfg.ldap_url)
         .await
         .with_context(|| format!("Falha ao conectar no LDAP {}", cfg.ldap_url))?;

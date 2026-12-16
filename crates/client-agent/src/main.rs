@@ -4,7 +4,7 @@ use chrono::{Local, Utc};
 use eframe::egui;
 use egui::{Color32, RichText, Rounding, TextureHandle, Vec2, ViewportCommand, WindowLevel};
 use futures_util::{SinkExt, StreamExt};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use shared::models::{
     AckPayload, ClientHeartbeat, NotificationPayload, WsClientMessage, WsServerMessage,
 };
@@ -21,15 +21,30 @@ use tracing::{info, warn};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, TrayIconBuilder};
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct ClientConfig {
     server_url: String,
     heartbeat_interval_secs: u64,
 }
 
+fn client_data_dir() -> PathBuf {
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let dir = PathBuf::from(local).join("HRMJ").join("NotificacoesCliente");
+        let _ = std::fs::create_dir_all(&dir);
+        return dir;
+    }
+    PathBuf::from(".")
+}
+
 fn resolve_client_config_path() -> PathBuf {
     if let Some(arg) = std::env::args().nth(1) {
-        return PathBuf::from(arg);
+        if arg != "--status" {
+            return PathBuf::from(arg);
+        }
+    }
+    let user_cfg = client_data_dir().join("client-config.toml");
+    if user_cfg.exists() {
+        return user_cfg;
     }
     let cwd = PathBuf::from("client-config.toml");
     if cwd.exists() {
@@ -43,7 +58,7 @@ fn resolve_client_config_path() -> PathBuf {
             }
         }
     }
-    cwd
+    user_cfg
 }
 
 impl ClientConfig {
@@ -404,7 +419,7 @@ fn spawn_ws_client(
     });
 }
 
-fn main() -> anyhow::Result<()> {
+fn run_client() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
 
     let cfg_path = resolve_client_config_path();
@@ -510,4 +525,18 @@ fn main() -> anyhow::Result<()> {
     .map_err(|e| anyhow::anyhow!("Erro no cliente popup: {}", e))?;
 
     Ok(())
+}
+
+fn main() {
+    if let Err(err) = run_client() {
+        let msg = format!("Falha ao iniciar Agente de Notificações:\n\n{:#}", err);
+        let log_path = client_data_dir().join("error.log");
+        let _ = std::fs::write(&log_path, &msg);
+        rfd::MessageDialog::new()
+            .set_title("Erro - Agente de Notificações HRMJ")
+            .set_level(rfd::MessageLevel::Error)
+            .set_description(&msg)
+            .show();
+        std::process::exit(1);
+    }
 }
