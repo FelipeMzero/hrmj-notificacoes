@@ -11,7 +11,7 @@ use egui::{Color32, RichText, Rounding, TextureHandle, Vec2, ViewportCommand};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use shared::models::{
     AdUserInfo, CreateNotificationRequest, NotificationAckInfo, NotificationPayload, OuInfo,
-    Recurrence, StationInfo, TargetScope,
+    Recurrence, StationInfo, TargetScope, TeamInfo,
 };
 use shared::ui_theme::{
     colors, heading_text, load_texture_from_bytes, office_card_frame, setup_outfit_theme,
@@ -28,6 +28,7 @@ use tray_icon::{Icon, MouseButton, TrayIconBuilder, TrayIconEvent};
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum ActiveTab {
     Compose,
+    Teams,
     Stations,
     History,
     Settings,
@@ -47,6 +48,7 @@ enum TargetChoice {
     All,
     OUs,
     Hosts,
+    Team,
 }
 
 struct AdminPanelApp {
@@ -63,8 +65,10 @@ struct AdminPanelApp {
     ous: Vec<OuInfo>,
     stations: Vec<StationInfo>,
     ad_users: Vec<AdUserInfo>,
+    teams: Vec<TeamInfo>,
     notifications: Vec<NotificationPayload>,
     acks: Vec<NotificationAckInfo>,
+    all_acks: Vec<NotificationAckInfo>,
     last_ad_sync: Option<String>,
     last_ad_error: Option<String>,
     last_refresh: std::time::Instant,
@@ -82,7 +86,14 @@ struct AdminPanelApp {
     target_choice: TargetChoice,
     selected_ous: HashSet<String>,
     selected_hosts: HashSet<String>,
+    selected_team_id: Option<String>,
     target_search: String,
+
+    // Aba Equipes
+    team_edit_id: Option<String>,
+    team_name_input: String,
+    team_members_selected: HashSet<String>,
+    team_member_search: String,
 
     // Aba Estações
     station_search: String,
@@ -129,8 +140,10 @@ impl AdminPanelApp {
             ous: Vec::new(),
             stations: Vec::new(),
             ad_users: Vec::new(),
+            teams: Vec::new(),
             notifications: Vec::new(),
             acks: Vec::new(),
+            all_acks: Vec::new(),
             last_ad_sync: None,
             last_ad_error: None,
             last_refresh: std::time::Instant::now() - std::time::Duration::from_secs(10),
@@ -146,7 +159,12 @@ impl AdminPanelApp {
             target_choice: TargetChoice::All,
             selected_ous: HashSet::new(),
             selected_hosts: HashSet::new(),
+            selected_team_id: None,
             target_search: String::new(),
+            team_edit_id: None,
+            team_name_input: String::new(),
+            team_members_selected: HashSet::new(),
+            team_member_search: String::new(),
             station_search: String::new(),
             station_ou_filter: String::new(),
             only_online: false,
@@ -182,7 +200,9 @@ impl AdminPanelApp {
             self.ous = db.list_ous().unwrap_or_default();
             self.stations = db.list_stations(&online_hosts).unwrap_or_default();
             self.ad_users = db.list_ad_users().unwrap_or_default();
+            self.teams = db.list_teams().unwrap_or_default();
             self.notifications = db.list_notifications().unwrap_or_default();
+            self.all_acks = db.list_acks(None).unwrap_or_default();
             self.acks = db
                 .list_acks(self.selected_notif_for_acks.as_deref())
                 .unwrap_or_default();
@@ -275,6 +295,21 @@ impl AdminPanelApp {
                     return;
                 }
                 TargetScope::Hosts(self.selected_hosts.iter().cloned().collect())
+            }
+            TargetChoice::Team => {
+                let Some(tid) = &self.selected_team_id else {
+                    self.set_banner("Selecione uma equipe para enviar.", true);
+                    return;
+                };
+                let Some(team) = self.teams.iter().find(|t| &t.id == tid) else {
+                    self.set_banner("Equipe selecionada não encontrada.", true);
+                    return;
+                };
+                TargetScope::Team {
+                    team_id: team.id.clone(),
+                    team_name: team.name.clone(),
+                    members: team.members.clone(),
+                }
             }
         };
 
@@ -497,6 +532,14 @@ impl eframe::App for AdminPanelApp {
                 Self::render_sidebar_item(
                     ui,
                     &mut self.active_tab,
+                    ActiveTab::Teams,
+                    &format!("Equipes ({})", self.teams.len()),
+                    "Montar grupos de usuários",
+                );
+                ui.add_space(4.0);
+                Self::render_sidebar_item(
+                    ui,
+                    &mut self.active_tab,
                     ActiveTab::Stations,
                     &format!("Estações & AD ({})", self.stations.len()),
                     "Hostname, IP, usuário e OU",
@@ -506,8 +549,8 @@ impl eframe::App for AdminPanelApp {
                     ui,
                     &mut self.active_tab,
                     ActiveTab::History,
-                    &format!("Agendamentos ({})", self.notifications.len()),
-                    "Recorrência e confirmações",
+                    &format!("Quadro Kanban ({})", self.notifications.len()),
+                    "Agendados, enviados e leituras",
                 );
 
                 ui.add_space(10.0);
@@ -554,6 +597,7 @@ impl eframe::App for AdminPanelApp {
             )
             .show(ctx, |ui| match self.active_tab {
                 ActiveTab::Compose => self.render_compose_tab(ctx, ui),
+                ActiveTab::Teams => self.render_teams_tab(ui),
                 ActiveTab::Stations => self.render_stations_tab(ui),
                 ActiveTab::History => self.render_history_tab(ui),
                 ActiveTab::Settings => self.render_settings_tab(ui),
@@ -717,9 +761,10 @@ impl AdminPanelApp {
                     ui.add_space(8.0);
 
                     ui.horizontal(|ui| {
-                        ui.radio_value(&mut self.target_choice, TargetChoice::All, "Todas as estações");
+                        ui.radio_value(&mut self.target_choice, TargetChoice::All, "Todas");
                         ui.radio_value(&mut self.target_choice, TargetChoice::OUs, "Por Setor (OU)");
                         ui.radio_value(&mut self.target_choice, TargetChoice::Hosts, "Por Máquina");
+                        ui.radio_value(&mut self.target_choice, TargetChoice::Team, "Por Equipe");
                     });
                     ui.add_space(8.0);
 
@@ -732,6 +777,31 @@ impl AdminPanelApp {
                             ))
                             .color(colors::TEXT_MUTED),
                         );
+                    } else if self.target_choice == TargetChoice::Team {
+                        if self.teams.is_empty() {
+                            ui.label(
+                                RichText::new("Nenhuma equipe criada ainda. Crie uma na aba 'Equipes'.")
+                                    .color(colors::TEXT_MUTED),
+                            );
+                        } else {
+                            egui::ScrollArea::vertical()
+                                .id_salt("team_picker_scroll")
+                                .max_height(400.0)
+                                .show(ui, |ui| {
+                                    for team in &self.teams {
+                                        let is_sel = self.selected_team_id.as_deref() == Some(&team.id);
+                                        let label = format!(
+                                            "{} ({} membro(s): {})",
+                                            team.name,
+                                            team.members.len(),
+                                            team.members.iter().take(4).cloned().collect::<Vec<_>>().join(", ")
+                                        );
+                                        if ui.radio(is_sel, label).clicked() {
+                                            self.selected_team_id = Some(team.id.clone());
+                                        }
+                                    }
+                                });
+                        }
                     } else {
                         ui.horizontal(|ui| {
                             ui.label("Buscar:");
@@ -813,6 +883,201 @@ impl AdminPanelApp {
                             });
                     }
                 });
+            });
+        });
+    }
+
+    fn render_teams_tab(&mut self, ui: &mut egui::Ui) {
+        ui.columns(2, |cols| {
+            // Coluna Esquerda: Criar / Editar Equipe
+            office_card_frame().show(&mut cols[0], |ui| {
+                ui.set_min_width(ui.available_width());
+                let title = if self.team_edit_id.is_some() {
+                    "Editar Equipe"
+                } else {
+                    "Montar Nova Equipe"
+                };
+                ui.label(subheading_text(title, 16.0));
+                ui.add_space(8.0);
+
+                ui.label("Nome da Equipe:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.team_name_input)
+                        .hint_text("Ex: Enfermagem UTI, Recepção, Plantão TI")
+                        .desired_width(f32::INFINITY),
+                );
+                ui.add_space(8.0);
+
+                ui.horizontal(|ui| {
+                    ui.label("Buscar usuário AD ou máquina:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.team_member_search)
+                            .hint_text("Nome, login ou setor...")
+                            .desired_width(180.0),
+                    );
+                });
+                ui.add_space(6.0);
+
+                let q = self.team_member_search.to_lowercase();
+                egui::ScrollArea::vertical()
+                    .id_salt("team_members_picker")
+                    .max_height(330.0)
+                    .show(ui, |ui| {
+                        for u in &self.ad_users {
+                            if !q.is_empty()
+                                && !u.username.to_lowercase().contains(&q)
+                                && !u.display_name.to_lowercase().contains(&q)
+                                && !u.department.to_lowercase().contains(&q)
+                            {
+                                continue;
+                            }
+                            let mut checked = self.team_members_selected.contains(&u.username);
+                            let label = if u.display_name.is_empty() {
+                                u.username.clone()
+                            } else if u.department.is_empty() {
+                                format!("{} ({})", u.display_name, u.username)
+                            } else {
+                                format!("{} ({}) • {}", u.display_name, u.username, u.department)
+                            };
+                            if ui.checkbox(&mut checked, label).changed() {
+                                if checked {
+                                    self.team_members_selected.insert(u.username.clone());
+                                } else {
+                                    self.team_members_selected.remove(&u.username);
+                                }
+                            }
+                        }
+                    });
+
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new(format!(
+                        "{} membro(s) selecionado(s)",
+                        self.team_members_selected.len()
+                    ))
+                    .size(12.5)
+                    .color(colors::TEXT_MUTED),
+                );
+                ui.add_space(8.0);
+
+                ui.horizontal(|ui| {
+                    let save_btn = egui::Button::new(
+                        RichText::new("  Salvar Equipe  ").color(Color32::WHITE),
+                    )
+                    .fill(colors::ACCENT)
+                    .rounding(Rounding::same(5.0));
+
+                    if ui.add(save_btn).clicked() {
+                        let name = self.team_name_input.trim().to_string();
+                        if name.is_empty() {
+                            self.set_banner("Informe o nome da equipe.", true);
+                        } else if self.team_members_selected.is_empty() {
+                            self.set_banner("Selecione pelo menos um usuário para a equipe.", true);
+                        } else {
+                            let id = self
+                                .team_edit_id
+                                .take()
+                                .unwrap_or_else(|| format!("team-{}", Utc::now().timestamp_millis()));
+                            let mut members: Vec<String> =
+                                self.team_members_selected.iter().cloned().collect();
+                            members.sort();
+                            let team = TeamInfo {
+                                id,
+                                name: name.clone(),
+                                members,
+                                created_at: Utc::now(),
+                            };
+                            if let Ok(db) = self.state.db.lock() {
+                                let _ = db.upsert_team(&team);
+                            }
+                            self.team_name_input.clear();
+                            self.team_members_selected.clear();
+                            self.set_banner(format!("Equipe '{}' salva!", name), false);
+                            self.refresh_data();
+                        }
+                    }
+
+                    if ui.button("Limpar").clicked() {
+                        self.team_edit_id = None;
+                        self.team_name_input.clear();
+                        self.team_members_selected.clear();
+                    }
+                });
+            });
+
+            // Coluna Direita: Equipes Salvas
+            office_card_frame().show(&mut cols[1], |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(subheading_text(
+                    &format!("Equipes Cadastradas ({})", self.teams.len()),
+                    16.0,
+                ));
+                ui.add_space(8.0);
+
+                let mut edit_team: Option<TeamInfo> = None;
+                let mut del_team_id: Option<String> = None;
+
+                egui::ScrollArea::vertical()
+                    .id_salt("saved_teams_scroll")
+                    .max_height(460.0)
+                    .show(ui, |ui| {
+                        if self.teams.is_empty() {
+                            ui.label(
+                                RichText::new("Nenhuma equipe cadastrada ainda.")
+                                    .color(colors::TEXT_MUTED),
+                            );
+                        }
+                        for t in &self.teams {
+                            egui::Frame::none()
+                                .fill(colors::BG_SIDEBAR)
+                                .stroke(egui::Stroke::new(1.0_f32, colors::BORDER))
+                                .rounding(Rounding::same(6.0))
+                                .inner_margin(egui::Margin::same(12.0))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.label(subheading_text(&t.name, 14.5));
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} membro(s): {}",
+                                            t.members.len(),
+                                            t.members.join(", ")
+                                        ))
+                                        .size(12.0)
+                                        .color(colors::TEXT_MUTED),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        if ui.small_button("Editar").clicked() {
+                                            edit_team = Some(t.clone());
+                                        }
+                                        if ui.small_button("Enviar Aviso").clicked() {
+                                            self.target_choice = TargetChoice::Team;
+                                            self.selected_team_id = Some(t.id.clone());
+                                            self.active_tab = ActiveTab::Compose;
+                                        }
+                                        if ui
+                                            .small_button(RichText::new("Excluir").color(colors::DANGER))
+                                            .clicked()
+                                        {
+                                            del_team_id = Some(t.id.clone());
+                                        }
+                                    });
+                                });
+                            ui.add_space(6.0);
+                        }
+                    });
+
+                if let Some(t) = edit_team {
+                    self.team_edit_id = Some(t.id);
+                    self.team_name_input = t.name;
+                    self.team_members_selected = t.members.into_iter().collect();
+                }
+                if let Some(id) = del_team_id {
+                    if let Ok(db) = self.state.db.lock() {
+                        let _ = db.delete_team(&id);
+                    }
+                    self.refresh_data();
+                }
             });
         });
     }
@@ -1059,134 +1324,126 @@ impl AdminPanelApp {
     }
 
     fn render_history_tab(&mut self, ui: &mut egui::Ui) {
-        ui.columns(2, |cols| {
-            office_card_frame().show(&mut cols[0], |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.label(subheading_text("Notificações e Agendamentos", 16.0));
-                ui.add_space(8.0);
+        let mut ack_counts: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for a in &self.all_acks {
+            *ack_counts.entry(a.notification_id.clone()).or_insert(0) += 1;
+        }
 
-                let mut action_toggle: Option<(String, bool)> = None;
-                let mut action_delete: Option<String> = None;
-                let mut action_resend: Option<NotificationPayload> = None;
+        let mut col_scheduled: Vec<&NotificationPayload> = Vec::new();
+        let mut col_sent: Vec<&NotificationPayload> = Vec::new();
+        let mut col_done: Vec<&NotificationPayload> = Vec::new();
 
-                egui::ScrollArea::vertical()
-                    .id_salt("notif_hist_scroll")
-                    .max_height(500.0)
-                    .show(ui, |ui| {
-                        for n in &self.notifications {
-                            ui.group(|ui| {
-                                ui.set_min_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    ui.label(subheading_text(&n.title, 14.5));
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            let (badge, color) = if n.active {
-                                                ("Ativo", colors::SUCCESS)
-                                            } else {
-                                                ("Concluído/Pausado", colors::TEXT_MUTED)
-                                            };
-                                            ui.label(RichText::new(badge).color(color).size(12.0));
-                                        },
-                                    );
-                                });
-                                ui.label(RichText::new(&n.message).color(colors::TEXT_MUTED).size(13.0));
-                                ui.label(
-                                    RichText::new(format!(
-                                        "Frequência: {} | Alvo: {} | Último envio: {} | Próximo: {}",
-                                        n.recurrence.label(),
-                                        n.target_scope.label(),
-                                        fmt_dt(n.last_sent_at),
-                                        fmt_dt(n.next_run_at)
-                                    ))
-                                    .size(11.5)
-                                    .color(colors::TEXT_MUTED),
-                                );
-                                ui.add_space(4.0);
-                                ui.horizontal(|ui| {
-                                    if ui.small_button("Reenviar Agora").clicked() {
-                                        action_resend = Some(n.clone());
-                                    }
-                                    if ui.small_button("Ver Leituras").clicked() {
-                                        self.selected_notif_for_acks = Some(n.id.clone());
-                                    }
-                                    if n.recurrence != Recurrence::Once {
-                                        let lbl = if n.active { "Pausar" } else { "Retomar" };
-                                        if ui.small_button(lbl).clicked() {
-                                            action_toggle = Some((n.id.clone(), !n.active));
-                                        }
-                                    }
-                                    if ui
-                                        .small_button(RichText::new("Excluir").color(colors::DANGER))
-                                        .clicked()
-                                    {
-                                        action_delete = Some(n.id.clone());
-                                    }
-                                });
-                            });
-                            ui.add_space(6.0);
-                        }
-                    });
+        for n in &self.notifications {
+            let count = ack_counts.get(&n.id).copied().unwrap_or(0);
+            if n.active && n.recurrence != Recurrence::Once {
+                col_scheduled.push(n);
+            } else if !n.active && count == 0 {
+                col_sent.push(n);
+            } else {
+                col_done.push(n);
+            }
+        }
 
-                if let Some(notif) = action_resend {
-                    let st = self.state.clone();
-                    let banner = self.status_banner.clone();
-                    self.rt.spawn(async move {
-                        admin_server::scheduler::send_notification_to_targets(&st, &notif).await;
-                        if let Ok(mut b) = banner.lock() {
-                            *b = Some((format!("Notificação '{}' reenviada!", notif.title), false));
-                        }
-                    });
-                }
-                if let Some((id, active)) = action_toggle {
-                    if let Ok(db) = self.state.db.lock() {
-                        let _ = db.set_notification_active(&id, active);
-                    }
-                    self.refresh_data();
-                }
-                if let Some(id) = action_delete {
-                    if let Ok(db) = self.state.db.lock() {
-                        let _ = db.delete_notification(&id);
-                    }
-                    if self.selected_notif_for_acks.as_deref() == Some(&id) {
-                        self.selected_notif_for_acks = None;
-                    }
-                    self.refresh_data();
+        let mut action_toggle: Option<(String, bool)> = None;
+        let mut action_delete: Option<String> = None;
+        let mut action_resend: Option<NotificationPayload> = None;
+
+        ui.columns(3, |cols| {
+            Self::render_kanban_column(
+                &mut cols[0],
+                "Agendados / Recorrentes",
+                colors::ACCENT,
+                &col_scheduled,
+                &ack_counts,
+                &mut self.selected_notif_for_acks,
+                &mut action_resend,
+                &mut action_toggle,
+                &mut action_delete,
+            );
+            Self::render_kanban_column(
+                &mut cols[1],
+                "Enviados (Aguardando Leitura)",
+                colors::WARNING,
+                &col_sent,
+                &ack_counts,
+                &mut self.selected_notif_for_acks,
+                &mut action_resend,
+                &mut action_toggle,
+                &mut action_delete,
+            );
+            Self::render_kanban_column(
+                &mut cols[2],
+                "Concluídos / Confirmados",
+                colors::SUCCESS,
+                &col_done,
+                &ack_counts,
+                &mut self.selected_notif_for_acks,
+                &mut action_resend,
+                &mut action_toggle,
+                &mut action_delete,
+            );
+        });
+
+        if let Some(notif) = action_resend {
+            let st = self.state.clone();
+            let banner = self.status_banner.clone();
+            self.rt.spawn(async move {
+                admin_server::scheduler::send_notification_to_targets(&st, &notif).await;
+                if let Ok(mut b) = banner.lock() {
+                    *b = Some((format!("Notificação '{}' reenviada!", notif.title), false));
                 }
             });
+        }
+        if let Some((id, active)) = action_toggle {
+            if let Ok(db) = self.state.db.lock() {
+                let _ = db.set_notification_active(&id, active);
+            }
+            self.refresh_data();
+        }
+        if let Some(id) = action_delete {
+            if let Ok(db) = self.state.db.lock() {
+                let _ = db.delete_notification(&id);
+            }
+            if self.selected_notif_for_acks.as_deref() == Some(&id) {
+                self.selected_notif_for_acks = None;
+            }
+            self.refresh_data();
+        }
 
-            office_card_frame().show(&mut cols[1], |ui| {
+        // Painel inferior com detalhes das confirmações de leitura quando selecionado
+        if self.selected_notif_for_acks.is_some() {
+            ui.add_space(10.0);
+            office_card_frame().show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label(subheading_text("Confirmações de Leitura (Ciente)", 16.0));
-                    if self.selected_notif_for_acks.is_some()
-                        && ui.small_button("Mostrar Todas").clicked()
-                    {
-                        self.selected_notif_for_acks = None;
-                        self.refresh_data();
-                    }
+                    ui.label(subheading_text("Confirmações de Leitura (Ciente)", 15.0));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Fechar Detalhes").clicked() {
+                            self.selected_notif_for_acks = None;
+                            self.refresh_data();
+                        }
+                    });
                 });
-                ui.add_space(8.0);
-
-                egui::ScrollArea::vertical()
-                    .id_salt("acks_scroll")
-                    .max_height(500.0)
-                    .show(ui, |ui| {
-                        if self.acks.is_empty() {
-                            ui.label(
-                                RichText::new("Nenhuma confirmação registrada ainda.")
-                                    .color(colors::TEXT_MUTED),
-                            );
-                        } else {
+                ui.add_space(6.0);
+                if self.acks.is_empty() {
+                    ui.label(
+                        RichText::new("Nenhuma confirmação registrada para este aviso ainda.")
+                            .color(colors::TEXT_MUTED),
+                    );
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("kanban_acks_scroll")
+                        .max_height(130.0)
+                        .show(ui, |ui| {
                             egui::Grid::new("acks_grid")
                                 .striped(true)
-                                .spacing([14.0, 6.0])
+                                .spacing([16.0, 5.0])
                                 .show(ui, |ui| {
-                                    ui.label(subheading_text("Hostname", 13.0));
-                                    ui.label(subheading_text("Usuário", 13.0));
-                                    ui.label(subheading_text("Confirmado em", 13.0));
+                                    ui.label(subheading_text("Hostname", 12.5));
+                                    ui.label(subheading_text("Usuário", 12.5));
+                                    ui.label(subheading_text("Confirmado em", 12.5));
                                     ui.end_row();
-
                                     for a in &self.acks {
                                         ui.label(&a.hostname);
                                         ui.label(&a.logged_user);
@@ -1194,9 +1451,103 @@ impl AdminPanelApp {
                                         ui.end_row();
                                     }
                                 });
-                        }
-                    });
+                        });
+                }
             });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_kanban_column(
+        ui: &mut egui::Ui,
+        col_title: &str,
+        accent_color: Color32,
+        items: &[&NotificationPayload],
+        ack_counts: &std::collections::HashMap<String, usize>,
+        selected_notif_for_acks: &mut Option<String>,
+        action_resend: &mut Option<NotificationPayload>,
+        action_toggle: &mut Option<(String, bool)>,
+        action_delete: &mut Option<String>,
+    ) {
+        office_card_frame().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(4.0, 20.0), egui::Sense::hover());
+                ui.painter().rect_filled(rect, Rounding::same(2.0), accent_color);
+                ui.add_space(6.0);
+                ui.label(subheading_text(&format!("{} ({})", col_title, items.len()), 14.5));
+            });
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(8.0);
+
+            egui::ScrollArea::vertical()
+                .id_salt(format!("kanban_col_{}", col_title))
+                .max_height(460.0)
+                .show(ui, |ui| {
+                    if items.is_empty() {
+                        ui.label(
+                            RichText::new("Nenhum item nesta coluna.")
+                                .size(12.5)
+                                .color(colors::TEXT_MUTED),
+                        );
+                    }
+                    for n in items {
+                        let acks = ack_counts.get(&n.id).copied().unwrap_or(0);
+                        egui::Frame::none()
+                            .fill(colors::BG_SIDEBAR)
+                            .stroke(egui::Stroke::new(1.0_f32, colors::BORDER))
+                            .rounding(Rounding::same(6.0))
+                            .inner_margin(egui::Margin::same(10.0))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.label(subheading_text(&n.title, 13.5));
+                                ui.label(
+                                    RichText::new(&n.message)
+                                        .size(12.0)
+                                        .color(colors::TEXT_MUTED),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} • {} • {} leitura(s)",
+                                        n.recurrence.label(),
+                                        n.target_scope.label(),
+                                        acks
+                                    ))
+                                    .size(11.0)
+                                    .color(accent_color),
+                                );
+                                ui.label(
+                                    RichText::new(format!("Enviado: {}", fmt_dt(n.last_sent_at)))
+                                        .size(11.0)
+                                        .color(colors::TEXT_MUTED),
+                                );
+                                ui.add_space(6.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.small_button("Reenviar").clicked() {
+                                        *action_resend = Some((*n).clone());
+                                    }
+                                    if ui.small_button("Leituras").clicked() {
+                                        *selected_notif_for_acks = Some(n.id.clone());
+                                    }
+                                    if n.recurrence != Recurrence::Once {
+                                        let lbl = if n.active { "Pausar" } else { "Retomar" };
+                                        if ui.small_button(lbl).clicked() {
+                                            *action_toggle = Some((n.id.clone(), !n.active));
+                                        }
+                                    }
+                                    if ui
+                                        .small_button(RichText::new("Excluir").color(colors::DANGER))
+                                        .clicked()
+                                    {
+                                        *action_delete = Some(n.id.clone());
+                                    }
+                                });
+                            });
+                        ui.add_space(6.0);
+                    }
+                });
         });
     }
 

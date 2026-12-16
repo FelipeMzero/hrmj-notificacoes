@@ -3,7 +3,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection};
 use shared::models::{
     AckPayload, AdUserInfo, ClientHeartbeat, NotificationAckInfo, NotificationPayload, OuInfo,
-    Recurrence, StationInfo, TargetScope,
+    Recurrence, StationInfo, TargetScope, TeamInfo,
 };
 use std::path::Path;
 
@@ -70,6 +70,12 @@ impl Database {
                 display_name TEXT NOT NULL DEFAULT '',
                 department TEXT NOT NULL DEFAULT '',
                 distinguished_name TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS teams (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                members_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
             );
             ",
         )?;
@@ -171,6 +177,46 @@ impl Database {
             }
         }
         tx.commit()?;
+        Ok(())
+    }
+
+    pub fn upsert_team(&self, team: &TeamInfo) -> Result<()> {
+        let members_json = serde_json::to_string(&team.members)?;
+        self.conn.execute(
+            "INSERT INTO teams (id, name, members_json, created_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name, members_json = excluded.members_json",
+            params![team.id, team.name, members_json, team.created_at.to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_teams(&self) -> Result<Vec<TeamInfo>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, name, members_json, created_at FROM teams ORDER BY name ASC")?;
+        let rows = stmt.query_map([], |row| {
+            let members_json: String = row.get(2)?;
+            let created_str: String = row.get(3)?;
+            let members: Vec<String> = serde_json::from_str(&members_json).unwrap_or_default();
+            let created_at = DateTime::parse_from_rfc3339(&created_str)
+                .map(|d| d.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            Ok(TeamInfo {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                members,
+                created_at,
+            })
+        })?;
+        let mut list = Vec::new();
+        for r in rows {
+            list.push(r?);
+        }
+        Ok(list)
+    }
+
+    pub fn delete_team(&self, id: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM teams WHERE id = ?1", params![id])?;
         Ok(())
     }
 

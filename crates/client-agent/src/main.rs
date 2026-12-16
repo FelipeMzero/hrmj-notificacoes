@@ -235,6 +235,27 @@ fn hide_win32(hwnd_val: isize) {
 #[cfg(not(windows))]
 fn hide_win32(_hwnd_val: isize) {}
 
+#[cfg(windows)]
+fn play_notification_alert() {
+    std::thread::spawn(|| {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let _ = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                "[System.Media.SystemSounds]::Exclamation.Play(); Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Rate = 1; $s.Speak('Atenção, um novo aviso!')",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    });
+}
+
+#[cfg(not(windows))]
+fn play_notification_alert() {}
+
 fn wake_popup_window(hwnd_slot: &Arc<AtomicIsize>, ctx_slot: &Arc<Mutex<Option<egui::Context>>>) {
     wake_and_center_win32(hwnd_slot.load(Ordering::Relaxed), 560, 460);
     if let Ok(slot) = ctx_slot.lock() {
@@ -450,9 +471,9 @@ impl eframe::App for PopupApp {
                     }
                     ui.vertical(|ui| {
                         ui.label(
-                            RichText::new("COMUNICADO INTERNO")
-                                .size(11.5)
-                                .color(colors::ACCENT),
+                            RichText::new("ATENÇÃO • UM NOVO AVISO")
+                                .size(12.0)
+                                .color(colors::DANGER),
                         );
                         ui.label(heading_text(&notif.title, 18.0));
                     });
@@ -773,6 +794,7 @@ fn spawn_ws_client(
                                                         if let Ok(mut q) = queue.lock() {
                                                             q.push_back(notif);
                                                         }
+                                                        play_notification_alert();
                                                         wake_popup_window(&hwnd_slot, &egui_ctx_slot);
                                                     }
                                                     WsServerMessage::Ping => {}
@@ -870,6 +892,7 @@ fn run_client() -> anyhow::Result<()> {
                 if let Ok(mut q) = tray_queue.lock() {
                     q.push_back(test_notif);
                 }
+                play_notification_alert();
                 wake_popup_window(&tray_hwnd, &tray_ctx);
             } else if event.id == exit_id {
                 if let Ok(mut e) = tray_exit.lock() {

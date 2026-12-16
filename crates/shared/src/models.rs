@@ -52,6 +52,12 @@ pub enum TargetScope {
     OUs(Vec<String>),
     /// Hostnames específicos.
     Hosts(Vec<String>),
+    /// Equipe / grupo de usuários ou estações.
+    Team {
+        team_id: String,
+        team_name: String,
+        members: Vec<String>,
+    },
 }
 
 impl TargetScope {
@@ -60,8 +66,20 @@ impl TargetScope {
             TargetScope::All => "Todas as estações".to_string(),
             TargetScope::OUs(ous) => format!("{} OU(s) selecionada(s)", ous.len()),
             TargetScope::Hosts(hosts) => format!("{} máquina(s) selecionada(s)", hosts.len()),
+            TargetScope::Team { team_name, members, .. } => {
+                format!("Equipe: {} ({} membros)", team_name, members.len())
+            }
         }
     }
+}
+
+/// Equipe (grupo de usuários do AD / estações) montada no painel Admin.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TeamInfo {
+    pub id: String,
+    pub name: String,
+    pub members: Vec<String>,
+    pub created_at: DateTime<Utc>,
 }
 
 /// Dados de uma notificação corporativa.

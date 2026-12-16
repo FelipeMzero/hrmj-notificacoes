@@ -49,6 +49,10 @@ fn station_matches_scope(station: &StationInfo, scope: &TargetScope) -> bool {
                 st_ou_lower == target_lower || st_ou_lower.ends_with(&format!(",{}", target_lower))
             })
         }
+        TargetScope::Team { members, .. } => members.iter().any(|m| {
+            (!station.logged_user.is_empty() && m.eq_ignore_ascii_case(&station.logged_user))
+                || m.eq_ignore_ascii_case(&station.hostname)
+        }),
     }
 }
 
