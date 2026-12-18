@@ -10,8 +10,9 @@ use shared::models::{
     AckPayload, ClientHeartbeat, NotificationPayload, WsClientMessage, WsServerMessage,
 };
 use shared::ui_theme::{
-    colors, heading_text, load_eframe_icon, load_texture_from_base64, load_texture_from_bytes,
-    load_tray_rgba, office_card_frame, setup_outfit_theme, subheading_text, LOGO_HRMJ, LOGO_IMS,
+    colors, danger_button, heading_text, load_eframe_icon, load_texture_from_base64,
+    load_texture_from_bytes, load_tray_rgba, office_card_frame, primary_button, secondary_button,
+    setup_outfit_theme, status_pill, subheading_text, LOGO_HRMJ, LOGO_IMS,
 };
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -466,55 +467,59 @@ impl eframe::App for PopupApp {
             return;
         };
 
-        // Barra superior do Popup com logos e botão X no canto
+        // Faixa institucional de 4px no topo + Cabeçalho do Popup
+        egui::TopBottomPanel::top("popup_top_accent")
+            .exact_height(4.0)
+            .frame(egui::Frame::none().fill(colors::ACCENT))
+            .show(ctx, |_| {});
+
         egui::TopBottomPanel::top("popup_header")
             .frame(
                 egui::Frame::none()
                     .fill(colors::BG_CARD)
                     .stroke(egui::Stroke::new(1.0_f32, colors::BORDER))
-                    .inner_margin(egui::Margin::symmetric(18.0, 12.0)),
+                    .inner_margin(egui::Margin::symmetric(20.0, 14.0)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     if let Some(tex) = &self.logo_hrmj {
-                        ui.add(egui::Image::new(tex).max_height(32.0).maintain_aspect_ratio(true));
+                        ui.add(egui::Image::new(tex).max_height(34.0).maintain_aspect_ratio(true));
                         ui.add_space(8.0);
                     }
                     if let Some(tex) = &self.logo_ims {
-                        ui.add(egui::Image::new(tex).max_height(32.0).maintain_aspect_ratio(true));
+                        ui.add(egui::Image::new(tex).max_height(34.0).maintain_aspect_ratio(true));
                         ui.add_space(12.0);
                     }
                     ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new("ATENÇÃO • UM NOVO AVISO")
-                                .size(12.0)
-                                .color(colors::DANGER),
+                        status_pill(
+                            ui,
+                            "ATENÇÃO • UM NOVO AVISO",
+                            colors::DANGER_SOFT,
+                            colors::DANGER,
                         );
+                        ui.add_space(2.0);
                         ui.label(heading_text(&notif.title, 18.0));
                     });
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                        let close_btn = egui::Button::new(
-                            RichText::new("  ✕  ")
-                                .size(15.0)
-                                .color(colors::TEXT_PRIMARY),
-                        )
-                        .fill(Color32::from_rgb(237, 235, 233))
-                        .rounding(Rounding::same(6.0));
-                        if ui.add(close_btn).on_hover_text("Fechar notificação").clicked() {
+                        if ui
+                            .add(secondary_button("✕").min_size(Vec2::new(32.0, 30.0)))
+                            .on_hover_text("Fechar notificação")
+                            .clicked()
+                        {
                             self.acknowledge_and_close(ctx, &notif.id);
                         }
                     });
                 });
             });
 
-        // Rodapé do Popup com botão "Ciente / Fechar"
+        // Rodapé do Popup com botão "Confirmar Leitura (Ciente)"
         egui::TopBottomPanel::bottom("popup_footer")
             .frame(
                 egui::Frame::none()
                     .fill(colors::BG_CARD)
                     .stroke(egui::Stroke::new(1.0_f32, colors::BORDER))
-                    .inner_margin(egui::Margin::symmetric(18.0, 10.0)),
+                    .inner_margin(egui::Margin::symmetric(20.0, 12.0)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -526,7 +531,7 @@ impl eframe::App for PopupApp {
                         .to_string();
                     let exp_txt = match notif.expires_at {
                         Some(exp) => format!(
-                            " • Válido até {}",
+                            "  •  Válido até {}",
                             exp.with_timezone(&Local).format("%d/%m %H:%M")
                         ),
                         None => String::new(),
@@ -538,16 +543,13 @@ impl eframe::App for PopupApp {
                     );
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let btn = egui::Button::new(
-                            RichText::new("  Ciente / Fechar  ")
-                                .size(14.0)
-                                .color(Color32::WHITE),
-                        )
-                        .fill(colors::ACCENT)
-                        .rounding(Rounding::same(6.0))
-                        .min_size(Vec2::new(140.0, 32.0));
-
-                        if ui.add(btn).clicked() {
+                        if ui
+                            .add(
+                                primary_button("Confirmar Leitura (Ciente)")
+                                    .min_size(Vec2::new(185.0, 34.0)),
+                            )
+                            .clicked()
+                        {
                             self.acknowledge_and_close(ctx, &notif.id);
                         }
                     });
@@ -569,18 +571,23 @@ impl eframe::App for PopupApp {
                         ui.add_space(8.0);
                         ui.label(
                             RichText::new(&notif.message)
-                                .size(14.5)
-                                .color(colors::TEXT_PRIMARY),
+                                .size(15.0)
+                                .color(colors::TEXT_SECONDARY),
                         );
                         if let Some(tex) = &self.current_image {
-                            ui.add_space(12.0);
+                            ui.add_space(14.0);
                             ui.centered_and_justified(|ui| {
-                                ui.add(
-                                    egui::Image::new(tex)
-                                        .max_size(Vec2::new(460.0, 240.0))
-                                        .maintain_aspect_ratio(true)
-                                        .rounding(Rounding::same(8.0)),
-                                );
+                                egui::Frame::none()
+                                    .stroke(egui::Stroke::new(1.0_f32, colors::BORDER))
+                                    .rounding(Rounding::same(8.0))
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::Image::new(tex)
+                                                .max_size(Vec2::new(450.0, 230.0))
+                                                .maintain_aspect_ratio(true)
+                                                .rounding(Rounding::same(8.0)),
+                                        );
+                                    });
                             });
                         }
                     });
@@ -617,10 +624,15 @@ impl PopupApp {
                         ui.add_space(10.0);
                     }
                     ui.vertical(|ui| {
-                        ui.label(heading_text(
-                            concat!("Agente de Notificações  •  v", env!("CARGO_PKG_VERSION")),
-                            16.5,
-                        ));
+                        ui.horizontal(|ui| {
+                            ui.label(heading_text("Agente de Notificações", 16.5));
+                            status_pill(
+                                ui,
+                                concat!("v", env!("CARGO_PKG_VERSION")),
+                                colors::ACCENT_SOFT,
+                                colors::ACCENT_TEXT,
+                            );
+                        });
                         ui.label(
                             RichText::new("Estação Cliente HRMJ / IMS")
                                 .size(11.5)
@@ -628,14 +640,11 @@ impl PopupApp {
                         );
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let close_btn = egui::Button::new(
-                            RichText::new("  ✕  ")
-                                .size(14.5)
-                                .color(colors::TEXT_PRIMARY),
-                        )
-                        .fill(Color32::from_rgb(237, 235, 233))
-                        .rounding(Rounding::same(5.0));
-                        if ui.add(close_btn).on_hover_text("Ocultar para bandeja").clicked() {
+                        if ui
+                            .add(secondary_button("✕").min_size(Vec2::new(30.0, 28.0)))
+                            .on_hover_text("Ocultar para bandeja")
+                            .clicked()
+                        {
                             if let Ok(mut s) = self.show_status_mode.lock() {
                                 *s = false;
                             }
@@ -659,12 +668,16 @@ impl PopupApp {
                         ui.horizontal(|ui| {
                             ui.label(subheading_text("Conexão & Estação", 14.5));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let (st_txt, st_col) = if is_conn {
-                                    ("● Conectado", colors::SUCCESS)
+                                if is_conn {
+                                    status_pill(ui, "● Conectado", colors::SUCCESS_SOFT, colors::SUCCESS);
                                 } else {
-                                    ("○ Procurando Admin...", colors::DANGER)
-                                };
-                                ui.label(RichText::new(st_txt).size(13.0).color(st_col));
+                                    status_pill(
+                                        ui,
+                                        "○ Procurando Admin...",
+                                        colors::DANGER_SOFT,
+                                        colors::DANGER,
+                                    );
+                                }
                             });
                         });
                         ui.add_space(6.0);
@@ -719,12 +732,10 @@ impl PopupApp {
                         ui.add_space(10.0);
 
                         ui.horizontal_wrapped(|ui| {
-                            let save_btn = egui::Button::new(
-                                RichText::new("  Salvar e Reconectar  ").color(Color32::WHITE),
-                            )
-                            .fill(colors::ACCENT)
-                            .rounding(Rounding::same(5.0));
-                            if ui.add(save_btn).clicked() {
+                            if ui
+                                .add(primary_button("Salvar e Reconectar"))
+                                .clicked()
+                            {
                                 let new_url = self.cfg_url_input.trim().to_string();
                                 let save_path = client_data_dir().join("client-config.toml");
                                 if let Ok(mut cfg) = self.shared_cfg.lock() {
@@ -747,7 +758,7 @@ impl PopupApp {
                                 }
                             }
 
-                            if ui.button("Descobrir na Rede").clicked() {
+                            if ui.add(secondary_button("Descobrir na Rede")).clicked() {
                                 self.cfg_url_input = "auto".to_string();
                                 let save_path = client_data_dir().join("client-config.toml");
                                 if let Ok(mut cfg) = self.shared_cfg.lock() {
@@ -760,7 +771,7 @@ impl PopupApp {
                                     Some("Buscando servidor Admin na rede 10.172.x.x...".to_string());
                             }
 
-                            if ui.button("Testar Popup").clicked() {
+                            if ui.add(secondary_button("Testar Popup")).clicked() {
                                 let test_notif = NotificationPayload {
                                     id: "test-local".to_string(),
                                     title: "Teste de Notificação HRMJ".to_string(),
@@ -785,17 +796,14 @@ impl PopupApp {
                                 self.load_next_from_queue(ctx);
                             }
 
-                            if ui.button("Ocultar").clicked() {
+                            if ui.add(secondary_button("Ocultar")).clicked() {
                                 if let Ok(mut s) = self.show_status_mode.lock() {
                                     *s = false;
                                 }
                                 self.hide_window(ctx);
                             }
 
-                            if ui
-                                .button(RichText::new("Encerrar Agente").color(colors::DANGER))
-                                .clicked()
-                            {
+                            if ui.add(danger_button("Encerrar Agente")).clicked() {
                                 std::process::exit(0);
                             }
                         });

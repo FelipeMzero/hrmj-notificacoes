@@ -14,8 +14,9 @@ use shared::models::{
     Recurrence, StationInfo, TargetScope, TeamInfo,
 };
 use shared::ui_theme::{
-    colors, heading_text, load_eframe_icon, load_texture_from_bytes, load_tray_rgba,
-    office_card_frame, setup_outfit_theme, subheading_text, LOGO_HRMJ, LOGO_IMS,
+    colors, danger_button, heading_text, kpi_card, load_eframe_icon, load_texture_from_bytes,
+    load_tray_rgba, office_card_frame, primary_button, secondary_button, setup_outfit_theme,
+    status_pill, subheading_text, subtle_card_frame, LOGO_HRMJ, LOGO_IMS,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -428,13 +429,13 @@ impl eframe::App for AdminPanelApp {
 
         let online_count = self.stations.iter().filter(|s| s.online).count();
 
-        // Cabeçalho Top Bar estilo Office (Branco com borda inferior sutil)
+        // Cabeçalho Top Bar corporativo Fluent 2
         egui::TopBottomPanel::top("header")
             .frame(
                 egui::Frame::none()
                     .fill(colors::BG_CARD)
                     .stroke(egui::Stroke::new(1.0_f32, colors::BORDER))
-                    .inner_margin(egui::Margin::symmetric(20.0, 12.0)),
+                    .inner_margin(egui::Margin::symmetric(22.0, 12.0)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -447,48 +448,58 @@ impl eframe::App for AdminPanelApp {
                         ui.add_space(14.0);
                     }
                     ui.vertical(|ui| {
-                        ui.label(heading_text(
-                            concat!("Central de Notificações Corporativas  •  v", env!("CARGO_PKG_VERSION")),
-                            19.0,
-                        ));
-                        let sync_txt = if let Some(err) = &self.last_ad_error {
-                            format!("Erro AD: {} (ver Configurações AD)", err)
-                        } else {
-                            format!(
-                                "Último sync: {}",
-                                self.last_ad_sync.as_deref().unwrap_or("Sincronizando...")
-                            )
-                        };
-                        let sync_color = if self.last_ad_error.is_some() {
-                            colors::DANGER
-                        } else {
-                            colors::TEXT_MUTED
-                        };
+                        ui.horizontal(|ui| {
+                            ui.label(heading_text("Central de Notificações Corporativas", 19.0));
+                            status_pill(
+                                ui,
+                                concat!("v", env!("CARGO_PKG_VERSION")),
+                                colors::ACCENT_SOFT,
+                                colors::ACCENT_TEXT,
+                            );
+                        });
                         ui.label(
                             RichText::new(format!(
-                                "AD: {} OUs  |  {} Estações ({} Online)  |  {} Usuários AD  |  {}",
+                                "{} OUs  •  {} Estações ({} Online)  •  {} Usuários AD",
                                 self.ous.len(),
                                 self.stations.len(),
                                 online_count,
-                                self.ad_users.len(),
-                                sync_txt
+                                self.ad_users.len()
                             ))
                             .size(12.5)
-                            .color(sync_color),
+                            .color(colors::TEXT_MUTED),
                         );
                     });
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let sync_btn = egui::Button::new(
-                            RichText::new("  Sincronizar AD  ")
-                                .size(13.5)
-                                .color(Color32::WHITE),
-                        )
-                        .fill(colors::ACCENT)
-                        .rounding(Rounding::same(5.0))
-                        .min_size(Vec2::new(130.0, 32.0));
-                        if ui.add(sync_btn).clicked() {
+                        if ui
+                            .add(secondary_button("Sincronizar AD").min_size(Vec2::new(128.0, 32.0)))
+                            .clicked()
+                        {
                             self.trigger_ad_sync();
+                        }
+                        ui.add_space(8.0);
+                        if let Some(err) = &self.last_ad_error {
+                            if ui
+                                .add(danger_button("Erro AD (Ver Config)"))
+                                .on_hover_text(err)
+                                .clicked()
+                            {
+                                self.active_tab = ActiveTab::Settings;
+                            }
+                        } else if let Some(sync) = &self.last_ad_sync {
+                            status_pill(
+                                ui,
+                                &format!("● AD Sync {}", sync),
+                                colors::SUCCESS_SOFT,
+                                colors::SUCCESS,
+                            );
+                        } else {
+                            status_pill(
+                                ui,
+                                "Sincronizando AD...",
+                                colors::NEUTRAL_SOFT,
+                                colors::TEXT_MUTED,
+                            );
                         }
                     });
                 });
@@ -501,15 +512,15 @@ impl eframe::App for AdminPanelApp {
                 .frame(
                     egui::Frame::none()
                         .fill(if is_err {
-                            Color32::from_rgb(253, 231, 233)
+                            colors::DANGER_SOFT
                         } else {
-                            Color32::from_rgb(223, 246, 221)
+                            colors::SUCCESS_SOFT
                         })
                         .stroke(egui::Stroke::new(
                             1.0_f32,
                             if is_err { colors::DANGER } else { colors::SUCCESS },
                         ))
-                        .inner_margin(egui::Margin::symmetric(20.0, 7.0)),
+                        .inner_margin(egui::Margin::symmetric(22.0, 8.0)),
                 )
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
@@ -519,7 +530,7 @@ impl eframe::App for AdminPanelApp {
                                 .size(13.5),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Fechar").clicked() {
+                            if ui.add(secondary_button("Fechar")).clicked() {
                                 if let Ok(mut b) = self.status_banner.lock() {
                                     *b = None;
                                 }
@@ -529,23 +540,23 @@ impl eframe::App for AdminPanelApp {
                 });
         }
 
-        // Menu Lateral estilo Opções do Microsoft Office
+        // Menu Lateral Agrupado (Fluent 2 / Office Options)
         egui::SidePanel::left("office_sidebar")
             .resizable(false)
-            .exact_width(240.0)
+            .exact_width(248.0)
             .frame(
                 egui::Frame::none()
                     .fill(colors::BG_SIDEBAR)
                     .stroke(egui::Stroke::new(1.0_f32, colors::BORDER))
-                    .inner_margin(egui::Margin::symmetric(12.0, 16.0)),
+                    .inner_margin(egui::Margin::symmetric(14.0, 16.0)),
             )
             .show(ctx, |ui| {
                 ui.label(
-                    RichText::new("OPÇÕES DO SISTEMA")
-                        .size(11.5)
+                    RichText::new("COMUNICAÇÃO")
+                        .size(11.0)
                         .color(colors::TEXT_MUTED),
                 );
-                ui.add_space(10.0);
+                ui.add_space(4.0);
 
                 Self::render_sidebar_item(
                     ui,
@@ -554,13 +565,26 @@ impl eframe::App for AdminPanelApp {
                     "Nova Notificação",
                     "Enviar comunicados e fotos",
                 );
-                ui.add_space(4.0);
+                Self::render_sidebar_item(
+                    ui,
+                    &mut self.active_tab,
+                    ActiveTab::History,
+                    &format!("Quadro Kanban ({})", self.notifications.len()),
+                    "Agendados, enviados e leituras",
+                );
                 Self::render_sidebar_item(
                     ui,
                     &mut self.active_tab,
                     ActiveTab::Teams,
                     &format!("Equipes ({})", self.teams.len()),
                     "Montar grupos de usuários",
+                );
+
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("DIRETÓRIO")
+                        .size(11.0)
+                        .color(colors::TEXT_MUTED),
                 );
                 ui.add_space(4.0);
                 Self::render_sidebar_item(
@@ -570,19 +594,14 @@ impl eframe::App for AdminPanelApp {
                     &format!("Estações & AD ({})", self.stations.len()),
                     "Hostname, IP, usuário e OU",
                 );
-                ui.add_space(4.0);
-                Self::render_sidebar_item(
-                    ui,
-                    &mut self.active_tab,
-                    ActiveTab::History,
-                    &format!("Quadro Kanban ({})", self.notifications.len()),
-                    "Agendados, enviados e leituras",
+
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("SISTEMA")
+                        .size(11.0)
+                        .color(colors::TEXT_MUTED),
                 );
-
-                ui.add_space(10.0);
-                ui.separator();
-                ui.add_space(10.0);
-
+                ui.add_space(4.0);
                 Self::render_sidebar_item(
                     ui,
                     &mut self.active_tab,
@@ -592,25 +611,29 @@ impl eframe::App for AdminPanelApp {
                 );
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    if ui
-                        .button(
-                            RichText::new("  Encerrar Servidor  ")
-                                .size(12.5)
-                                .color(colors::DANGER),
-                        )
-                        .clicked()
-                    {
-                        if let Ok(mut e) = self.allow_exit.lock() {
-                            *e = true;
+                    subtle_card_frame().show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.label(
+                            RichText::new("● Servidor WebSocket :8080")
+                                .size(12.0)
+                                .color(colors::SUCCESS),
+                        );
+                        ui.label(
+                            RichText::new("Fechar a janela (X) mantém em 2º plano.")
+                                .size(11.0)
+                                .color(colors::TEXT_MUTED),
+                        );
+                        ui.add_space(6.0);
+                        if ui
+                            .add(danger_button("Encerrar Servidor").min_size(Vec2::new(ui.available_width(), 28.0)))
+                            .clicked()
+                        {
+                            if let Ok(mut e) = self.allow_exit.lock() {
+                                *e = true;
+                            }
+                            std::process::exit(0);
                         }
-                        std::process::exit(0);
-                    }
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new("Fechar a janela (X) mantém\no servidor em 2º plano.")
-                            .size(11.5)
-                            .color(colors::TEXT_MUTED),
-                    );
+                    });
                 });
             });
 
@@ -1402,15 +1425,46 @@ impl AdminPanelApp {
         let mut action_delete: Option<String> = None;
         let mut action_resend: Option<NotificationPayload> = None;
 
+        let online_count = self.stations.iter().filter(|s| s.online).count();
+        ui.columns(4, |kpis| {
+            kpi_card(
+                &mut kpis[0],
+                "Estações Online",
+                &online_count.to_string(),
+                &format!("de {} cadastradas", self.stations.len()),
+                colors::SUCCESS,
+            );
+            kpi_card(
+                &mut kpis[1],
+                "Agendados Ativos",
+                &col_scheduled.len().to_string(),
+                "Recorrentes em execução",
+                colors::ACCENT,
+            );
+            kpi_card(
+                &mut kpis[2],
+                "Aguardando Leitura",
+                &col_sent.len().to_string(),
+                "Enviados sem confirmação",
+                colors::WARNING,
+            );
+            kpi_card(
+                &mut kpis[3],
+                "Confirmados",
+                &col_done.len().to_string(),
+                &format!("{} expirado(s)", col_expired.len()),
+                colors::TEXT_SECONDARY,
+            );
+        });
+        ui.add_space(12.0);
+
         ui.horizontal(|ui| {
             ui.label(subheading_text("Quadro Kanban de Avisos", 16.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let new_btn = egui::Button::new(
-                    RichText::new("  + Novo Aviso  ").color(Color32::WHITE),
-                )
-                .fill(colors::ACCENT)
-                .rounding(Rounding::same(5.0));
-                if ui.add(new_btn).clicked() {
+                if ui
+                    .add(primary_button("+ Novo Aviso").min_size(Vec2::new(130.0, 32.0)))
+                    .clicked()
+                {
                     self.active_tab = ActiveTab::Compose;
                 }
             });
@@ -1578,69 +1632,74 @@ impl AdminPanelApp {
                     }
                     for n in items {
                         let acks = ack_counts.get(&n.id).copied().unwrap_or(0);
-                        egui::Frame::none()
-                            .fill(colors::BG_SIDEBAR)
-                            .stroke(egui::Stroke::new(1.0_f32, colors::BORDER))
-                            .rounding(Rounding::same(6.0))
-                            .inner_margin(egui::Margin::same(10.0))
-                            .show(ui, |ui| {
-                                ui.set_min_width(ui.available_width());
-                                ui.label(subheading_text(&n.title, 13.5));
-                                ui.label(
-                                    RichText::new(&n.message)
-                                        .size(12.0)
-                                        .color(colors::TEXT_MUTED),
-                                );
-                                ui.add_space(4.0);
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} • {} • {} leitura(s)",
-                                        n.recurrence.label(),
-                                        n.target_scope.label(),
-                                        acks
-                                    ))
-                                    .size(11.0)
-                                    .color(accent_color),
-                                );
-                                let exp_info = match n.expires_at {
-                                    Some(e) if is_expired_col => {
-                                        format!("Expirou em: {}", fmt_dt(Some(e)))
-                                    }
-                                    Some(e) => format!("Válido até: {}", fmt_dt(Some(e))),
-                                    None => "Sem expiração".to_string(),
-                                };
-                                ui.label(
-                                    RichText::new(format!(
-                                        "Enviado: {} | {}",
-                                        fmt_dt(n.last_sent_at),
-                                        exp_info
-                                    ))
-                                    .size(11.0)
+                        subtle_card_frame().show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.label(subheading_text(&n.title, 13.5));
+                            ui.label(
+                                RichText::new(&n.message)
+                                    .size(12.0)
                                     .color(colors::TEXT_MUTED),
+                            );
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                let (pill_bg, pill_fg) = if is_expired_col {
+                                    (colors::DANGER_SOFT, colors::DANGER)
+                                } else if n.active {
+                                    (colors::ACCENT_SOFT, colors::ACCENT_TEXT)
+                                } else if acks > 0 {
+                                    (colors::SUCCESS_SOFT, colors::SUCCESS)
+                                } else {
+                                    (colors::WARNING_SOFT, colors::WARNING)
+                                };
+                                status_pill(ui, &n.recurrence.label(), pill_bg, pill_fg);
+                                status_pill(
+                                    ui,
+                                    &format!("{} leitura(s)", acks),
+                                    colors::NEUTRAL_SOFT,
+                                    colors::TEXT_SECONDARY,
                                 );
-                                ui.add_space(6.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    if !is_expired_col && ui.small_button("Reenviar").clicked() {
-                                        *action_resend = Some((*n).clone());
-                                    }
-                                    if ui.small_button("Leituras").clicked() {
-                                        *selected_notif_for_acks = Some(n.id.clone());
-                                    }
-                                    if !is_expired_col && n.recurrence != Recurrence::Once {
-                                        let lbl = if n.active { "Pausar" } else { "Retomar" };
-                                        if ui.small_button(lbl).clicked() {
-                                            *action_toggle = Some((n.id.clone(), !n.active));
-                                        }
-                                    }
-                                    if ui
-                                        .small_button(RichText::new("Excluir").color(colors::DANGER))
-                                        .clicked()
-                                    {
-                                        *action_delete = Some(n.id.clone());
-                                    }
-                                });
                             });
-                        ui.add_space(6.0);
+                            ui.add_space(4.0);
+                            let exp_info = match n.expires_at {
+                                Some(e) if is_expired_col => {
+                                    format!("Expirou em: {}", fmt_dt(Some(e)))
+                                }
+                                Some(e) => format!("Válido até: {}", fmt_dt(Some(e))),
+                                None => "Sem expiração".to_string(),
+                            };
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}  •  Enviado: {}  •  {}",
+                                    n.target_scope.label(),
+                                    fmt_dt(n.last_sent_at),
+                                    exp_info
+                                ))
+                                .size(11.0)
+                                .color(colors::TEXT_MUTED),
+                            );
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if !is_expired_col && ui.small_button("Reenviar").clicked() {
+                                    *action_resend = Some((*n).clone());
+                                }
+                                if ui.small_button("Leituras").clicked() {
+                                    *selected_notif_for_acks = Some(n.id.clone());
+                                }
+                                if !is_expired_col && n.recurrence != Recurrence::Once {
+                                    let lbl = if n.active { "Pausar" } else { "Retomar" };
+                                    if ui.small_button(lbl).clicked() {
+                                        *action_toggle = Some((n.id.clone(), !n.active));
+                                    }
+                                }
+                                if ui
+                                    .small_button(RichText::new("Excluir").color(colors::DANGER))
+                                    .clicked()
+                                {
+                                    *action_delete = Some(n.id.clone());
+                                }
+                            });
+                        });
+                        ui.add_space(8.0);
                     }
                 });
         });
