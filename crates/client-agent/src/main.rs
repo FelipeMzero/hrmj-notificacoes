@@ -2,7 +2,7 @@
 
 use chrono::{Local, Utc};
 use eframe::egui;
-use egui::{Color32, RichText, Rounding, TextureHandle, Vec2, ViewportCommand, WindowLevel};
+use egui::{RichText, Rounding, TextureHandle, Vec2, ViewportCommand, WindowLevel};
 use futures_util::{SinkExt, StreamExt};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde::{Deserialize, Serialize};
@@ -257,7 +257,7 @@ fn play_notification_alert() {
 fn play_notification_alert() {}
 
 fn wake_popup_window(hwnd_slot: &Arc<AtomicIsize>, ctx_slot: &Arc<Mutex<Option<egui::Context>>>) {
-    wake_and_center_win32(hwnd_slot.load(Ordering::Relaxed), 560, 460);
+    wake_and_center_win32(hwnd_slot.load(Ordering::Relaxed), 720, 580);
     if let Ok(slot) = ctx_slot.lock() {
         if let Some(ctx) = slot.as_ref() {
             ctx.send_viewport_cmd(ViewportCommand::Visible(true));
@@ -339,8 +339,8 @@ impl PopupApp {
 
     fn show_centered(&mut self, ctx: &egui::Context) {
         self.is_visible = true;
-        let popup_w = 560.0_f32;
-        let popup_h = 460.0_f32;
+        let popup_w = 720.0_f32;
+        let popup_h = 580.0_f32;
         if let Some(monitor) = ctx.input(|i| i.viewport().monitor_size) {
             let x = ((monitor.x - popup_w) * 0.5).max(0.0);
             let y = ((monitor.y - popup_h) * 0.5).max(0.0);
@@ -349,7 +349,7 @@ impl PopupApp {
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
         ctx.send_viewport_cmd(ViewportCommand::Focus);
-        wake_and_center_win32(self.hwnd_slot.load(Ordering::Relaxed), 560, 460);
+        wake_and_center_win32(self.hwnd_slot.load(Ordering::Relaxed), 720, 580);
     }
 
     fn load_next_from_queue(&mut self, ctx: &egui::Context) {
@@ -583,7 +583,7 @@ impl eframe::App for PopupApp {
                                     .show(ui, |ui| {
                                         ui.add(
                                             egui::Image::new(tex)
-                                                .max_size(Vec2::new(450.0, 230.0))
+                                                .max_size(Vec2::new(620.0, 320.0))
                                                 .maintain_aspect_ratio(true)
                                                 .rounding(Rounding::same(8.0)),
                                         );
@@ -1072,8 +1072,8 @@ fn run_client() -> anyhow::Result<()> {
     );
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([560.0, 460.0])
-        .with_min_inner_size([420.0, 320.0])
+        .with_inner_size([720.0, 580.0])
+        .with_min_inner_size([560.0, 440.0])
         .with_position([-3000.0, -3000.0])
         .with_visible(true)
         .with_always_on_top()
