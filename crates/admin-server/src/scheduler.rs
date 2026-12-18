@@ -58,6 +58,10 @@ fn station_matches_scope(station: &StationInfo, scope: &TargetScope) -> bool {
 
 /// Dispara uma notificação para as estações alvo (envia em tempo real às online e enfileira às offline).
 pub async fn send_notification_to_targets(state: &AppState, notif: &NotificationPayload) {
+    if notif.is_expired(Utc::now()) {
+        info!("Notificação '{}' ({}) expirada — envio ignorado.", notif.title, notif.id);
+        return;
+    }
     let online_hosts = state.online_hostnames().await;
     let stations = {
         let Ok(db) = state.db.lock() else { return };
@@ -142,8 +146,25 @@ pub fn spawn_background_tasks(state: AppState) {
             };
 
             for notif in due_list {
+                if notif.is_expired(now) {
+                    if let Ok(db) = sched_state.db.lock() {
+                        let _ = db.update_notification_schedule(
+                            &notif.id,
+                            notif.last_sent_at.unwrap_or(now),
+                            None,
+                            false,
+                        );
+                    }
+                    continue;
+                }
+
                 send_notification_to_targets(&sched_state, &notif).await;
-                let next_run = notif.recurrence.next_run(now);
+                let mut next_run = notif.recurrence.next_run(now);
+                if let Some(nr) = next_run {
+                    if notif.is_expired(nr) {
+                        next_run = None;
+                    }
+                }
                 let still_active = next_run.is_some();
                 if let Ok(db) = sched_state.db.lock() {
                     if let Err(e) = db.update_notification_schedule(&notif.id, now, next_run, still_active) {

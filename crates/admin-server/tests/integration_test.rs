@@ -149,6 +149,7 @@ async fn test_end_to_end_websocket_dispatch_and_ack() {
             image_base64: None,
             recurrence: Recurrence::Hourly,
             target_scope: TargetScope::Hosts(vec!["ESTACAO-TESTE-01".to_string()]),
+            duration_minutes: Some(60),
             sender: "TI".to_string(),
         },
     )

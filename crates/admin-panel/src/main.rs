@@ -51,6 +51,16 @@ enum TargetChoice {
     Team,
 }
 
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum DurationChoice {
+    Never,
+    Minutes30,
+    Hours2,
+    Hours24,
+    Days7,
+    CustomMinutes,
+}
+
 struct AdminPanelApp {
     rt: Arc<Runtime>,
     state: AppState,
@@ -83,6 +93,8 @@ struct AdminPanelApp {
     image_filename: Option<String>,
     recurrence_choice: RecurrenceChoice,
     custom_minutes: String,
+    duration_choice: DurationChoice,
+    custom_duration_minutes: String,
     target_choice: TargetChoice,
     selected_ous: HashSet<String>,
     selected_hosts: HashSet<String>,
@@ -156,6 +168,8 @@ impl AdminPanelApp {
             image_filename: None,
             recurrence_choice: RecurrenceChoice::Once,
             custom_minutes: "30".to_string(),
+            duration_choice: DurationChoice::Hours24,
+            custom_duration_minutes: "60".to_string(),
             target_choice: TargetChoice::All,
             selected_ous: HashSet::new(),
             selected_hosts: HashSet::new(),
@@ -313,12 +327,24 @@ impl AdminPanelApp {
             }
         };
 
+        let duration_minutes = match self.duration_choice {
+            DurationChoice::Never => None,
+            DurationChoice::Minutes30 => Some(30),
+            DurationChoice::Hours2 => Some(120),
+            DurationChoice::Hours24 => Some(24 * 60),
+            DurationChoice::Days7 => Some(7 * 24 * 60),
+            DurationChoice::CustomMinutes => {
+                Some(self.custom_duration_minutes.trim().parse::<u64>().unwrap_or(60).max(1))
+            }
+        };
+
         let req = CreateNotificationRequest {
             title: self.title.trim().to_string(),
             message: self.message.trim().to_string(),
             image_base64: self.image_base64.clone(),
             recurrence,
             target_scope,
+            duration_minutes,
             sender: self.sender_name.trim().to_string(),
         };
 
@@ -737,6 +763,29 @@ impl AdminPanelApp {
                             egui::TextEdit::singleline(&mut self.custom_minutes).desired_width(50.0),
                         );
                         ui.label("minuto(s)");
+                    });
+
+                    ui.add_space(12.0);
+                    ui.label(subheading_text("Tempo de Validade (Até quando deve aparecer)", 15.0));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.radio_value(&mut self.duration_choice, DurationChoice::Minutes30, "30 min");
+                        ui.radio_value(&mut self.duration_choice, DurationChoice::Hours2, "2 horas");
+                        ui.radio_value(&mut self.duration_choice, DurationChoice::Hours24, "24 horas");
+                        ui.radio_value(&mut self.duration_choice, DurationChoice::Days7, "7 dias");
+                        ui.radio_value(&mut self.duration_choice, DurationChoice::Never, "Sem limite");
+                    });
+                    ui.horizontal(|ui| {
+                        ui.radio_value(
+                            &mut self.duration_choice,
+                            DurationChoice::CustomMinutes,
+                            "Personalizado:",
+                        );
+                        ui.add_enabled(
+                            self.duration_choice == DurationChoice::CustomMinutes,
+                            egui::TextEdit::singleline(&mut self.custom_duration_minutes)
+                                .desired_width(55.0),
+                        );
+                        ui.label("minuto(s) (após esse tempo não aparece mais)");
                     });
 
                     ui.add_space(16.0);
@@ -1324,6 +1373,7 @@ impl AdminPanelApp {
     }
 
     fn render_history_tab(&mut self, ui: &mut egui::Ui) {
+        let now = Utc::now();
         let mut ack_counts: std::collections::HashMap<String, usize> =
             std::collections::HashMap::new();
         for a in &self.all_acks {
@@ -1333,10 +1383,13 @@ impl AdminPanelApp {
         let mut col_scheduled: Vec<&NotificationPayload> = Vec::new();
         let mut col_sent: Vec<&NotificationPayload> = Vec::new();
         let mut col_done: Vec<&NotificationPayload> = Vec::new();
+        let mut col_expired: Vec<&NotificationPayload> = Vec::new();
 
         for n in &self.notifications {
             let count = ack_counts.get(&n.id).copied().unwrap_or(0);
-            if n.active && n.recurrence != Recurrence::Once {
+            if n.is_expired(now) {
+                col_expired.push(n);
+            } else if n.active && n.recurrence != Recurrence::Once {
                 col_scheduled.push(n);
             } else if !n.active && count == 0 {
                 col_sent.push(n);
@@ -1349,11 +1402,27 @@ impl AdminPanelApp {
         let mut action_delete: Option<String> = None;
         let mut action_resend: Option<NotificationPayload> = None;
 
-        ui.columns(3, |cols| {
+        ui.horizontal(|ui| {
+            ui.label(subheading_text("Quadro Kanban de Avisos", 16.0));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let new_btn = egui::Button::new(
+                    RichText::new("  + Novo Aviso  ").color(Color32::WHITE),
+                )
+                .fill(colors::ACCENT)
+                .rounding(Rounding::same(5.0));
+                if ui.add(new_btn).clicked() {
+                    self.active_tab = ActiveTab::Compose;
+                }
+            });
+        });
+        ui.add_space(8.0);
+
+        ui.columns(4, |cols| {
             Self::render_kanban_column(
                 &mut cols[0],
-                "Agendados / Recorrentes",
+                "Agendados",
                 colors::ACCENT,
+                false,
                 &col_scheduled,
                 &ack_counts,
                 &mut self.selected_notif_for_acks,
@@ -1363,8 +1432,9 @@ impl AdminPanelApp {
             );
             Self::render_kanban_column(
                 &mut cols[1],
-                "Enviados (Aguardando Leitura)",
+                "Enviados",
                 colors::WARNING,
+                false,
                 &col_sent,
                 &ack_counts,
                 &mut self.selected_notif_for_acks,
@@ -1374,9 +1444,22 @@ impl AdminPanelApp {
             );
             Self::render_kanban_column(
                 &mut cols[2],
-                "Concluídos / Confirmados",
+                "Confirmados",
                 colors::SUCCESS,
+                false,
                 &col_done,
+                &ack_counts,
+                &mut self.selected_notif_for_acks,
+                &mut action_resend,
+                &mut action_toggle,
+                &mut action_delete,
+            );
+            Self::render_kanban_column(
+                &mut cols[3],
+                "Expirados",
+                colors::DANGER,
+                true,
+                &col_expired,
                 &ack_counts,
                 &mut self.selected_notif_for_acks,
                 &mut action_resend,
@@ -1462,6 +1545,7 @@ impl AdminPanelApp {
         ui: &mut egui::Ui,
         col_title: &str,
         accent_color: Color32,
+        is_expired_col: bool,
         items: &[&NotificationPayload],
         ack_counts: &std::collections::HashMap<String, usize>,
         selected_notif_for_acks: &mut Option<String>,
@@ -1475,7 +1559,7 @@ impl AdminPanelApp {
                 let (rect, _) = ui.allocate_exact_size(Vec2::new(4.0, 20.0), egui::Sense::hover());
                 ui.painter().rect_filled(rect, Rounding::same(2.0), accent_color);
                 ui.add_space(6.0);
-                ui.label(subheading_text(&format!("{} ({})", col_title, items.len()), 14.5));
+                ui.label(subheading_text(&format!("{} ({})", col_title, items.len()), 14.0));
             });
             ui.add_space(8.0);
             ui.separator();
@@ -1483,7 +1567,7 @@ impl AdminPanelApp {
 
             egui::ScrollArea::vertical()
                 .id_salt(format!("kanban_col_{}", col_title))
-                .max_height(460.0)
+                .max_height(440.0)
                 .show(ui, |ui| {
                     if items.is_empty() {
                         ui.label(
@@ -1518,20 +1602,31 @@ impl AdminPanelApp {
                                     .size(11.0)
                                     .color(accent_color),
                                 );
+                                let exp_info = match n.expires_at {
+                                    Some(e) if is_expired_col => {
+                                        format!("Expirou em: {}", fmt_dt(Some(e)))
+                                    }
+                                    Some(e) => format!("Válido até: {}", fmt_dt(Some(e))),
+                                    None => "Sem expiração".to_string(),
+                                };
                                 ui.label(
-                                    RichText::new(format!("Enviado: {}", fmt_dt(n.last_sent_at)))
-                                        .size(11.0)
-                                        .color(colors::TEXT_MUTED),
+                                    RichText::new(format!(
+                                        "Enviado: {} | {}",
+                                        fmt_dt(n.last_sent_at),
+                                        exp_info
+                                    ))
+                                    .size(11.0)
+                                    .color(colors::TEXT_MUTED),
                                 );
                                 ui.add_space(6.0);
                                 ui.horizontal_wrapped(|ui| {
-                                    if ui.small_button("Reenviar").clicked() {
+                                    if !is_expired_col && ui.small_button("Reenviar").clicked() {
                                         *action_resend = Some((*n).clone());
                                     }
                                     if ui.small_button("Leituras").clicked() {
                                         *selected_notif_for_acks = Some(n.id.clone());
                                     }
-                                    if n.recurrence != Recurrence::Once {
+                                    if !is_expired_col && n.recurrence != Recurrence::Once {
                                         let lbl = if n.active { "Pausar" } else { "Retomar" };
                                         if ui.small_button(lbl).clicked() {
                                             *action_toggle = Some((n.id.clone(), !n.active));

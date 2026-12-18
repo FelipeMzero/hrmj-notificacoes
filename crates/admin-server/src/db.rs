@@ -49,6 +49,7 @@ impl Database {
                 created_at TEXT NOT NULL,
                 next_run_at TEXT,
                 last_sent_at TEXT,
+                expires_at TEXT,
                 active INTEGER NOT NULL DEFAULT 1,
                 sender TEXT NOT NULL DEFAULT 'Admin'
             );
@@ -79,6 +80,10 @@ impl Database {
             );
             ",
         )?;
+        // Migração segura para bancos existentes sem a coluna expires_at
+        let _ = self
+            .conn
+            .execute("ALTER TABLE notifications ADD COLUMN expires_at TEXT", []);
         Ok(())
     }
 
@@ -287,8 +292,8 @@ impl Database {
         let rec_json = serde_json::to_string(&n.recurrence)?;
         let scope_json = serde_json::to_string(&n.target_scope)?;
         self.conn.execute(
-            "INSERT INTO notifications (id, title, message, image_base64, recurrence_json, target_scope_json, created_at, next_run_at, last_sent_at, active, sender)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            "INSERT INTO notifications (id, title, message, image_base64, recurrence_json, target_scope_json, created_at, next_run_at, last_sent_at, expires_at, active, sender)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 n.id,
                 n.title,
@@ -299,6 +304,7 @@ impl Database {
                 n.created_at.to_rfc3339(),
                 n.next_run_at.map(|d| d.to_rfc3339()),
                 n.last_sent_at.map(|d| d.to_rfc3339()),
+                n.expires_at.map(|d| d.to_rfc3339()),
                 if n.active { 1 } else { 0 },
                 n.sender,
             ],
@@ -308,7 +314,7 @@ impl Database {
 
     pub fn list_notifications(&self) -> Result<Vec<NotificationPayload>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, title, message, image_base64, recurrence_json, target_scope_json, created_at, next_run_at, last_sent_at, active, sender
+            "SELECT id, title, message, image_base64, recurrence_json, target_scope_json, created_at, next_run_at, last_sent_at, expires_at, active, sender
              FROM notifications ORDER BY created_at DESC LIMIT 200",
         )?;
         let rows = stmt.query_map([], Self::map_notification_row)?;
@@ -321,7 +327,7 @@ impl Database {
 
     pub fn due_notifications(&self, now: DateTime<Utc>) -> Result<Vec<NotificationPayload>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, title, message, image_base64, recurrence_json, target_scope_json, created_at, next_run_at, last_sent_at, active, sender
+            "SELECT id, title, message, image_base64, recurrence_json, target_scope_json, created_at, next_run_at, last_sent_at, expires_at, active, sender
              FROM notifications WHERE active = 1 AND next_run_at IS NOT NULL",
         )?;
         let rows = stmt.query_map([], Self::map_notification_row)?;
@@ -384,8 +390,9 @@ impl Database {
 
     pub fn take_pending_deliveries(&self, hostname: &str) -> Result<Vec<NotificationPayload>> {
         let host = hostname.to_uppercase();
+        let now = Utc::now();
         let mut stmt = self.conn.prepare(
-            "SELECT n.id, n.title, n.message, n.image_base64, n.recurrence_json, n.target_scope_json, n.created_at, n.next_run_at, n.last_sent_at, n.active, n.sender
+            "SELECT n.id, n.title, n.message, n.image_base64, n.recurrence_json, n.target_scope_json, n.created_at, n.next_run_at, n.last_sent_at, n.expires_at, n.active, n.sender
              FROM pending_deliveries p
              JOIN notifications n ON n.id = p.notification_id
              WHERE p.hostname = ?1",
@@ -393,7 +400,10 @@ impl Database {
         let rows = stmt.query_map(params![host], Self::map_notification_row)?;
         let mut list = Vec::new();
         for r in rows {
-            list.push(r?);
+            let n = r?;
+            if !n.is_expired(now) {
+                list.push(n);
+            }
         }
         self.conn
             .execute("DELETE FROM pending_deliveries WHERE hostname = ?1", params![host])?;
@@ -454,7 +464,8 @@ impl Database {
         let created_str: String = row.get(6)?;
         let next_str: Option<String> = row.get(7)?;
         let last_str: Option<String> = row.get(8)?;
-        let active_int: i64 = row.get(9)?;
+        let exp_str: Option<String> = row.get(9)?;
+        let active_int: i64 = row.get(10)?;
 
         let recurrence: Recurrence =
             serde_json::from_str(&rec_json).unwrap_or(Recurrence::Once);
@@ -470,6 +481,9 @@ impl Database {
         let last_sent_at = last_str
             .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
             .map(|d| d.with_timezone(&Utc));
+        let expires_at = exp_str
+            .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+            .map(|d| d.with_timezone(&Utc));
 
         Ok(NotificationPayload {
             id: row.get(0)?,
@@ -481,8 +495,9 @@ impl Database {
             created_at,
             next_run_at,
             last_sent_at,
+            expires_at,
             active: active_int != 0,
-            sender: row.get(10)?,
+            sender: row.get(11)?,
         })
     }
 }

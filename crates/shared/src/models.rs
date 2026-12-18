@@ -95,8 +95,16 @@ pub struct NotificationPayload {
     pub created_at: DateTime<Utc>,
     pub next_run_at: Option<DateTime<Utc>>,
     pub last_sent_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub expires_at: Option<DateTime<Utc>>,
     pub active: bool,
     pub sender: String,
+}
+
+impl NotificationPayload {
+    pub fn is_expired(&self, now: DateTime<Utc>) -> bool {
+        matches!(self.expires_at, Some(exp) if now >= exp)
+    }
 }
 
 /// Requisição para criar uma nova notificação.
@@ -107,6 +115,8 @@ pub struct CreateNotificationRequest {
     pub image_base64: Option<String>,
     pub recurrence: Recurrence,
     pub target_scope: TargetScope,
+    #[serde(default)]
+    pub duration_minutes: Option<u64>,
     pub sender: String,
 }
 

@@ -352,7 +352,15 @@ impl PopupApp {
     }
 
     fn load_next_from_queue(&mut self, ctx: &egui::Context) {
-        let next = self.queue.lock().ok().and_then(|mut q| q.pop_front());
+        let now = Utc::now();
+        let next = self.queue.lock().ok().and_then(|mut q| {
+            while let Some(item) = q.pop_front() {
+                if !item.is_expired(now) {
+                    return Some(item);
+                }
+            }
+            None
+        });
         if let Some(notif) = next {
             self.current_image = notif
                 .image_base64
@@ -441,6 +449,14 @@ impl eframe::App for PopupApp {
 
         ctx.request_repaint_after(std::time::Duration::from_millis(500));
 
+        // Se o aviso atual já expirou, fecha automaticamente
+        if let Some(cur) = self.current.as_ref() {
+            if cur.is_expired(Utc::now()) {
+                self.current = None;
+                self.load_next_from_queue(ctx);
+            }
+        }
+
         // Se não há notificação ativa, verifica se a janela de Status foi aberta pela bandeja
         let Some(notif) = self.current.clone() else {
             let status_open = self.show_status_mode.lock().map(|g| *g).unwrap_or(false);
@@ -508,8 +524,15 @@ impl eframe::App for PopupApp {
                         .with_timezone(&Local)
                         .format("%d/%m/%Y %H:%M")
                         .to_string();
+                    let exp_txt = match notif.expires_at {
+                        Some(exp) => format!(
+                            " • Válido até {}",
+                            exp.with_timezone(&Local).format("%d/%m %H:%M")
+                        ),
+                        None => String::new(),
+                    };
                     ui.label(
-                        RichText::new(format!("Enviado por {} em {}", notif.sender, sent_time))
+                        RichText::new(format!("Enviado por {} em {}{}", notif.sender, sent_time, exp_txt))
                             .size(12.0)
                             .color(colors::TEXT_MUTED),
                     );
@@ -748,6 +771,7 @@ impl PopupApp {
                                     created_at: Utc::now(),
                                     next_run_at: None,
                                     last_sent_at: Some(Utc::now()),
+                                    expires_at: None,
                                     active: false,
                                     sender: "Sistema".to_string(),
                                 };
@@ -986,6 +1010,7 @@ fn run_client() -> anyhow::Result<()> {
                     created_at: Utc::now(),
                     next_run_at: None,
                     last_sent_at: Some(Utc::now()),
+                    expires_at: None,
                     active: false,
                     sender: "Sistema".to_string(),
                 };

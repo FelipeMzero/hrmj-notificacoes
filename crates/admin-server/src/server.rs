@@ -81,7 +81,15 @@ pub async fn create_and_dispatch_notification(
 ) -> Result<NotificationPayload> {
     let now = Utc::now();
     let id = Uuid::new_v4().to_string();
-    let next_run_at = req.recurrence.next_run(now);
+    let expires_at = req
+        .duration_minutes
+        .map(|m| now + chrono::Duration::minutes(m.max(1) as i64));
+    let mut next_run_at = req.recurrence.next_run(now);
+    if let (Some(nr), Some(exp)) = (next_run_at, expires_at) {
+        if nr >= exp {
+            next_run_at = None;
+        }
+    }
     let active = next_run_at.is_some();
 
     let notif = NotificationPayload {
@@ -94,6 +102,7 @@ pub async fn create_and_dispatch_notification(
         created_at: now,
         next_run_at,
         last_sent_at: Some(now),
+        expires_at,
         active,
         sender: req.sender,
     };
